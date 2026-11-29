@@ -7,7 +7,16 @@ import os
 import sqlite3
 from datetime import datetime, timedelta
 
-DB_FILE = "tracker_dev.db"
+def _resolve_db_file() -> str:
+    """Use Flet writable app storage on Android/mobile; fall back to local file on desktop."""
+    storage_dir = os.environ.get("FLET_APP_STORAGE_DATA")
+    if storage_dir:
+        os.makedirs(storage_dir, exist_ok=True)
+        return os.path.join(storage_dir, "tracker_dev.db")
+    return "tracker_dev.db"
+
+
+DB_FILE = _resolve_db_file()
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS user_profile (

@@ -1,17 +1,18 @@
-## Task & Kanban Issue Link
-- **Kanban Issue:** Closes #<!-- Enter GitHub Issue Number, e.g. Closes #5 -->
-- **Task ID (from Sprint Backlog):** `S_-__`
-- **Role / Module Folder:** <!-- backend (src/db, src/backend) | ui (src/ui) | data (src/analytics) | lead (main.py) -->
+## Cycle & Issue Link
+- **GitHub Issue:** Closes #<!-- Enter Issue Number, e.g. Closes #23 -->
+- **Milestone:** `M_` <!-- M0 | M1 | M2 | M3 | M4 | M5 -->
+- **Owned Folder:** <!-- src/db & src/backend (Anuj) | src/ui (Saurabh) | src/analytics (Uday) | main.py & src/contracts.py (Sumit) -->
 
-## Personal Google Drive Task Living Doc (Stage 2 & Stage 4 Proof)
-- **Task Living Doc Link:** [Paste your Google Drive Task Living Doc URL here]
-- [ ] All sub-tasks in my Task Living Doc are marked `[x] Completed`
-- [ ] Stage 4 Objective Local Tests ran and passed (`PASS`)
+## Live Playtest & Mid-Dev Plug & Play Proof
+- [ ] Ran `python -m src.<folder>.<module>` self-test (value-validating assertions passed)
+- [ ] Ran `python main.py --check-integration` (`PASS`)
+- [ ] Tested live in `python main.py` (and Android test APK if mobile slice) — zero silent `Rs.0`, `/ Rs.1`, or clipping bugs
+- [ ] Logged a crisp **5–8 line As-Built Summary** in the Shared Codebase Registry (Section 3 & Section 5)
 
-## Architectural Guardrail Self-Check (Mandatory Before Requesting @Sumit Review)
-- [ ] Target branch of this PR is **`dev`** (NOT `main`)
-- [ ] I only modified files inside my assigned module folder (Zero merge conflict rule)
-- [ ] Zero forbidden imports (`pandas`, `numpy`, `scikit-learn`, `matplotlib`, `plotly` are NOT used)
-- [ ] **If Backend (Anuj):** `pending_transactions` resolves via `WHERE internal_id = ?` and `upi://pay` preserves signed QR params (`mc`, `sign`, `orgid`)
-- [ ] **If Frontend (Saurabh):** Uses native Flet controls and wires `RESUMED` lifecycle / tagging popups via `src/contracts.py`
-- [ ] **If Analytics (Uday):** Guards against `stdev == 0` and `len(history) < 4` before dividing in Z-Score (`Z > 2.5`)
+## Architectural Guardrails (Mandatory Before Lead Review)
+- [ ] Target branch is **`dev`** (NEVER `main`)
+- [ ] Only modified files inside my owned folder (no edits to `main.py`, `src/contracts.py`, or committed `*.db` / `*.csv`)
+- [ ] Zero forbidden heavy imports (`pandas`, `numpy`, `scipy`, `scikit-learn`, `matplotlib`, `plotly`)
+- [ ] **Backend (Anuj):** `PRAGMA foreign_keys = ON`, `WHERE internal_id = ?`, UPI 2.0 params (`mc`, `sign`, `orgid`, `tr`, `mode`) preserved, `jnius` wrapped in `try...except ImportError`
+- [ ] **Frontend (Saurabh):** Matches locked FigJam Moodboard PNG + 3 hexes, Flet 1.0+ APIs (`ft.Padding`, `ft.Border`, `ft.Icons`), auto-refresh works after pending resolve/tag
+- [ ] **Analytics (Uday):** Pure Python stdlib only, Z-Score guards (`len < 4`, `stdev == 0`), over-budget Health Score turns `RED` (`<45`)

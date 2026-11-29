@@ -1,6 +1,6 @@
 """
 main.py
-Project Lead Integration Hub & Flet 1.0+/0.80+ UPI Payment App Shell (Task S0-02).
+Agile v2.0 Minimal Dark Fintech Shell & Hidden Dev Drawer (M0-L1).
 - Option 1: 3-State Progress Chips (🟡 Built-in 0/N -> 🔵 Partial k/N -> 🟢 LIVE N/N)
 - Option 2: Clickable Chips -> File-by-File Module Inspector Popup
 - Payment App UX across Home, Scan & Pay, and Analytics tabs
@@ -141,8 +141,9 @@ def launch_flet_app(page: ft.Page):
     ensure_db_ready()
     active_tab = [0]
     selected_upi_app = ["GPay"]
+    from src.db.seed_mock_data import DB_FILE as ACTIVE_DB_FILE
     body_container = ft.Container(expand=True)
-    header_chips_container = ft.Container()
+    dev_drawer_body = ft.Column(spacing=10, scroll=ft.ScrollMode.AUTO)
 
     def notify(msg: str, color: str = "#10B981"):
         page.overlay.append(ft.SnackBar(content=ft.Text(msg, color="#FFFFFF", size=12), bgcolor=color, open=True))
@@ -205,26 +206,70 @@ def launch_flet_app(page: ft.Page):
             dlg.open = True
             page.update()
 
-    # --- OPTION 1: 3-STATE PROGRESS CHIPS (🟡 Built-in ➔ 🔵 Partial ➔ 🟢 LIVE) ---
-    def build_status_bar() -> ft.Control:
+    # --- HIDDEN DEV DRAWER (Agile v2.0: Zero Dev Clutter on Consumer Screens) ---
+    def build_dev_drawer_contents() -> list:
         reg = get_detailed_module_registry()
-        chips = []
+        controls = [
+            ft.Container(
+                content=ft.Column([
+                    ft.Text("Dev Drawer", size=16, weight=ft.FontWeight.BOLD, color="#F8FAFC"),
+                    ft.Text("Agile v2.0 Module & Storage Inspector", size=11, color="#94A3B8"),
+                ], spacing=2),
+                padding=pad(l=14, r=14, t=16, b=10),
+                border=border_bottom("#1E293B", 1.0),
+            ),
+            ft.Container(
+                content=ft.Column([
+                    ft.Text("SQLITE STORAGE PATH", size=10, weight=ft.FontWeight.BOLD, color="#64748B"),
+                    ft.Text(str(ACTIVE_DB_FILE), size=11, color="#38BDF8", selectable=True),
+                ], spacing=3),
+                margin=pad(l=14, r=14, t=8, b=4),
+                padding=pad(all_val=10),
+                bgcolor="#151B28",
+                border=make_border("#1E293B", 1.0),
+                border_radius=8,
+            ),
+        ]
         for key in ("anuj", "saurabh", "uday"):
             info = reg[key]
-            chips.append(
+            controls.append(
                 ft.Container(
                     content=ft.Row([
+                        ft.Column([
+                            ft.Text(f"{info['member']}", size=13, weight=ft.FontWeight.W_600, color="#F8FAFC"),
+                            ft.Text(f"{info['role']} • {info['live_count']}/{info['total_count']} Live", size=11, color="#94A3B8"),
+                        ], spacing=2, expand=True),
                         ft.Text(info["chip_label"], size=10, weight=ft.FontWeight.BOLD, color=info["color"]),
-                    ], spacing=2, tight=True),
-                    padding=pad(l=7, r=7, t=4, b=4),
-                    bgcolor="#1E293B",
-                    border=make_border(info["color"], 1.2),
-                    border_radius=6,
+                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
+                    margin=pad(l=14, r=14, t=2, b=2),
+                    padding=pad(all_val=10),
+                    bgcolor="#151B28",
+                    border=make_border(info["color"], 1.0),
+                    border_radius=8,
                     on_click=lambda e, k=key: open_member_inspector_popup(k),
-                    tooltip="Tap to inspect file-by-file module status",
                 )
             )
-        return ft.Row(controls=chips, alignment=ft.MainAxisAlignment.SPACE_BETWEEN)
+        controls.append(
+            ft.Container(
+                content=safe_outlined_btn("Refresh Active View", lambda e: (render_active_tab(), notify("View refreshed")), border_color="#334155"),
+                margin=pad(l=14, r=14, t=10, b=14),
+            )
+        )
+        return controls
+
+    dev_drawer = ft.NavigationDrawer(
+        bgcolor="#0F172A",
+        controls=[dev_drawer_body],
+    )
+    page.end_drawer = dev_drawer
+
+    def open_dev_drawer(e=None):
+        dev_drawer_body.controls = build_dev_drawer_contents()
+        if hasattr(page, "open"):
+            page.open(dev_drawer)
+        else:
+            dev_drawer.open = True
+            page.update()
 
     # ========================================================================
     # TAB 1: HOME (UPI WALLET, QUICK ACTIONS, 1-TAP RESUME & PASSBOOK FEED)
@@ -531,7 +576,7 @@ def launch_flet_app(page: ft.Page):
         return ft.ListView(controls=rows, spacing=9, padding=pad(all_val=14))
 
     def render_active_tab():
-        header_chips_container.content = build_status_bar()
+        dev_drawer_body.controls = build_dev_drawer_contents()
         summary = get_dashboard_summary()
         idx = active_tab[0]
         if idx == 0:
@@ -556,23 +601,39 @@ def launch_flet_app(page: ft.Page):
         ],
     )
 
-    page.add(
-        ft.Column([
-            ft.Container(
-                content=ft.Column([
-                    ft.Row([
-                        ft.Text("ExpTracker UPI", size=17, weight=ft.FontWeight.BOLD, color="#FFFFFF"),
-                        ft.Text("Tap any chip for file status ▾", size=10, color="#38BDF8"),
-                    ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
-                    header_chips_container,
-                ], spacing=6),
-                padding=pad(l=12, r=12, t=10, b=10),
-                bgcolor="#0F172A",
-                border=border_bottom("#1E293B", 1.2),
+    # Wire Android/Desktop lifecycle resume verification popup if available
+    register_resume = _try_import("src.ui.popups", "register_lifecycle_resume_listener")
+    if register_resume:
+        try:
+            register_resume(page, on_resolved=lambda *args, **kwargs: render_active_tab())
+        except Exception:
+            pass
+
+    top_bar = ft.Container(
+        content=ft.Row([
+            ft.Text("ExpTracker", size=18, weight=ft.FontWeight.BOLD, color="#F8FAFC"),
+            ft.IconButton(
+                icon=ft.Icons.TUNE,
+                icon_color="#64748B",
+                icon_size=18,
+                tooltip="Dev Drawer",
+                on_click=open_dev_drawer,
             ),
-            body_container,
-            nav,
-        ], expand=True, spacing=0)
+        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        padding=pad(l=16, r=8, t=6, b=6),
+        bgcolor="#0B0F19",
+        border=border_bottom("#1E293B", 1.0),
+    )
+
+    page.add(
+        ft.SafeArea(
+            content=ft.Column([
+                top_bar,
+                body_container,
+                nav,
+            ], expand=True, spacing=0),
+            expand=True,
+        )
     )
     render_active_tab()
 
