@@ -2,7 +2,7 @@
 name = "exptracker-upi"
 version = "0.1.5"
 description = "Automated Expenditure Tracker with QR-Integrated UPI Payment Log Analysis"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
     "flet>=0.24.0",
 ]
@@ -16,15 +16,7 @@ build_number = 1
 
 [tool.flet.app]
 path = "."
-exclude = [
-    "docs/**",
-    ".github/**",
-    "*.db",
-    "*.db-wal",
-    "*.db-shm",
-    "*.csv",
-    "tests/**",
-]
+exclude = ["docs", "tests"]
 
 [tool.flet.android.permission]
 "android.permission.INTERNET" = true

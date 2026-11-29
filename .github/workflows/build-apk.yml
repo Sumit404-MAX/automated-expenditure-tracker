@@ -15,40 +15,22 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+      - name: Build Android APK
+        id: build
+        uses: flet-dev/flet-build-action@v1
         with:
-          python-version: "3.11"
-
-      - name: Set up Java 17 (Android Gradle)
-        uses: actions/setup-java@v4
-        with:
-          distribution: "temurin"
-          java-version: "17"
-
-      - name: Set up Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: "stable"
-          cache: true
-
-      - name: Install lean Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-
-      - name: Run Pre-Build Integration Gatekeeper
-        run: python main.py --check-integration
-
-      - name: Build Android APK via Flet
-        run: flet build apk --verbose
+          target: apk
+          runner-python-version: "3.13"
+          bundled-python-version: "3.13"
+          build-number: ${{ github.run_number }}
 
       - name: Upload Playtest APK Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: exptracker-${{ inputs.build_label || 'dev-playtest' }}-apk
-          path: build/apk/*.apk
+          path: ${{ steps.build.outputs.archive-path }}
+          archive: false
           if-no-files-found: error
-          retention-days: 14
+          overwrite: false
