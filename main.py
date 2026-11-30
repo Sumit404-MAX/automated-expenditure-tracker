@@ -263,9 +263,12 @@ def launch_flet_app(page: ft.Page):
     )
     page.end_drawer = dev_drawer
 
-    def open_dev_drawer(e=None):
+    async def open_dev_drawer(e=None):
         dev_drawer_body.controls = build_dev_drawer_contents()
-        if hasattr(page, "open"):
+        page.update()
+        if hasattr(page, "show_end_drawer"):
+            await page.show_end_drawer()
+        elif hasattr(page, "open"):
             page.open(dev_drawer)
         else:
             dev_drawer.open = True
