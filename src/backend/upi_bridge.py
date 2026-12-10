@@ -9,8 +9,8 @@ Responsibilities:
 1. NPCI UPI 2.0 Signed Deep Link generation (preserves mc, sign, orgid, tr, mode, tid).
 2. UPI URI extraction & normalization (parse_upi_uri).
 3. Pre-intent atomic pending state preservation (initiate_upi_intent_flow -> pending_transactions).
-4. Flet 0.80+/1.0+ async-safe Android/iOS UPI Intent launcher (page.launch_url / ft.UrlLauncher
-   with inspect.iscoroutine + page.run_task) and strict False return on mobile launch failure.
+4. Flet 0.80+/1.1+ async-safe Android/iOS UPI Intent launcher (page.launch_url with
+   inspect.iscoroutine + page.run_task) and strict False return on mobile launch failure.
 """
 
 import asyncio
@@ -111,10 +111,12 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
 def build_signed_upi_uri(raw_qr_uri: str, amount: float) -> str:
     """
     Builds a canonical NPCI UPI 2.0 payment URI preserving signed merchant parameters intact.
-    Preserves mc, sign, orgid, tr, tid, mode verbatim while injecting am (2 decimals) and cu=INR.
+    Allows amount == 0.0 safely so live UI preview typing (e.g. clearing input field) never crashes,
+    while rejecting negative amounts (< 0).
     """
-    if float(amount) <= 0:
-        raise ValueError(f"Transaction amount must be strictly positive (> 0), got: {amount}")
+    amt_val = float(amount)
+    if amt_val < 0:
+        raise ValueError(f"Transaction amount cannot be negative, got: {amount}")
 
     raw_cleaned = (raw_qr_uri or "").strip()
     if not raw_cleaned:
@@ -133,7 +135,7 @@ def build_signed_upi_uri(raw_qr_uri: str, amount: float) -> str:
     for k, v in params:
         k_lower = k.lower()
         if k_lower == "am":
-            updated_params.append(("am", f"{float(amount):.2f}"))
+            updated_params.append(("am", f"{amt_val:.2f}"))
             seen_am = True
         elif k_lower == "cu":
             updated_params.append(("cu", "INR"))
@@ -142,7 +144,7 @@ def build_signed_upi_uri(raw_qr_uri: str, amount: float) -> str:
             updated_params.append((k, v))
 
     if not seen_am:
-        updated_params.append(("am", f"{float(amount):.2f}"))
+        updated_params.append(("am", f"{amt_val:.2f}"))
     if not seen_cu:
         updated_params.append(("cu", "INR"))
 
@@ -192,7 +194,7 @@ def _is_mobile_platform(page: Optional[Any] = None) -> bool:
 
 
 def _schedule_flet_coroutine(coro: Any, page: Optional[Any] = None) -> bool:
-    """Safely schedules a Flet 0.80+/1.0+ async launch_url coroutine via page.run_task or asyncio."""
+    """Safely schedules a Flet 0.80+/1.1+ async launch_url coroutine via page.run_task or asyncio."""
     if page is not None and hasattr(page, "run_task") and callable(page.run_task):
         async def _runner():
             return await coro
@@ -218,8 +220,8 @@ def _schedule_flet_coroutine(coro: Any, page: Optional[Any] = None) -> bool:
 
 def _launch_via_flet(intent_uri: str, page: Optional[Any] = None) -> bool:
     """
-    Invokes Flet's page.launch_url(intent_uri) or ft.UrlLauncher().launch_url(intent_uri),
-    handling both synchronous calls and Flet 0.80+/1.0+ coroutines safely.
+    Invokes Flet's page.launch_url(intent_uri) (or ft.UrlLauncher attached to page.services/overlay),
+    handling both synchronous calls and Flet 0.80+/1.1+ coroutines safely.
     """
     if page is not None and hasattr(page, "launch_url") and callable(page.launch_url):
         res = page.launch_url(intent_uri)
@@ -231,8 +233,13 @@ def _launch_via_flet(intent_uri: str, page: Optional[Any] = None) -> bool:
         import flet as ft  # type: ignore
 
         url_launcher_cls = getattr(ft, "UrlLauncher", None)
-        if url_launcher_cls is not None:
+        if url_launcher_cls is not None and page is not None:
             launcher = url_launcher_cls()
+            services = getattr(page, "services", None)
+            if isinstance(services, list) and launcher not in services:
+                services.append(launcher)
+            elif hasattr(page, "overlay") and isinstance(page.overlay, list) and launcher not in page.overlay:
+                page.overlay.append(launcher)
             if hasattr(launcher, "launch_url") and callable(launcher.launch_url):
                 res = launcher.launch_url(intent_uri)
                 if inspect.iscoroutine(res):
@@ -250,10 +257,9 @@ def launch_upi_intent(
     preferred_app: Optional[str] = None,
 ) -> bool:
     """
-    Cross-platform Flet 0.80+/1.0+ UPI intent launcher:
-    - On Android/iOS: Dispatches via page.launch_url(intent_uri) / ft.UrlLauncher using
-      inspect.iscoroutine() + page.run_task(). If dispatch fails on mobile, strictly returns False
-      (never falls through to desktop simulator True).
+    Cross-platform Flet 0.80+/1.1+ UPI intent launcher:
+    - On Android/iOS: Dispatches via page.launch_url(intent_uri) using inspect.iscoroutine() +
+      page.run_task(). If dispatch fails on mobile, strictly returns False.
     - On Windows/Linux Desktop: Logs simulated dispatch cleanly and returns True without crashing.
     """
     if not intent_uri or not str(intent_uri).strip():
@@ -273,7 +279,6 @@ def launch_upi_intent(
         _LAST_DISPATCHED_INTENT["platform"] = "mobile_launch_failed"
         return False
 
-    # Desktop simulator safe mode (prevents Windows 'no app associated with upi://' popup error)
     _LAST_DISPATCHED_INTENT["platform"] = "desktop_simulator"
     print(f"[UPI Bridge Desktop Simulator] Intent ready -> {intent_uri}")
     return True
@@ -289,6 +294,7 @@ def initiate_upi_intent_flow(
 ) -> Dict[str, Any]:
     """
     Core M1-C1 Pipeline: Preserves transaction state BEFORE switching to an external UPI app.
+    Strictly enforces amount > 0 before persisting or launching a UPI intent.
     """
     if float(amount) <= 0:
         raise ValueError(f"Amount must be greater than zero, received {amount}")
@@ -400,16 +406,18 @@ if __name__ == "__main__":
     assert "@" in built_uri and "%40" not in built_uri
     print("[PASS] Test 1: NPCI UPI 2.0 signed parameters preserved verbatim (Rs. 1.00).")
 
-    # Test 2: Shorthand VPA parsing & input guard
+    # Test 2: Shorthand VPA parsing, 0.0 live-preview safety & negative-amount guard
     parsed_vpa = parse_upi_uri("anuj.kushwaha@paytm")
     assert parsed_vpa["pa"] == "anuj.kushwaha@paytm"
     assert "Anuj" in parsed_vpa["pn"]
+    zero_preview = build_signed_upi_uri("merchant@upi", 0.0)
+    assert "am=0.00" in zero_preview, "0.0 preview URI must not crash when user clears input"
     try:
-        build_signed_upi_uri("merchant@upi", 0.0)
-        assert False, "Zero amount must raise ValueError"
+        build_signed_upi_uri("merchant@upi", -5.0)
+        assert False, "Negative amount must raise ValueError"
     except ValueError:
         pass
-    print("[PASS] Test 2: Shorthand VPA normalization & zero-amount guard passed.")
+    print("[PASS] Test 2: Shorthand VPA, 0.0 live-preview safety & negative-amount guard passed.")
 
     # Test 3: NPCI response string parser & async Flet mobile launcher checks
     ok_resp = parse_upi_response_string("txnId=UPI99887766&responseCode=00&Status=SUCCESS&ApprovalRefNo=412345")
@@ -417,7 +425,6 @@ if __name__ == "__main__":
     empty_resp = parse_upi_response_string("")
     assert empty_resp["status"] == "PENDING", "Empty callback must trigger 1-Tap fallback"
 
-    # Verify async page.launch_url scheduling & mobile failure -> False
     scheduled_tasks = []
 
     class _MockAndroidPage:
@@ -437,7 +444,6 @@ if __name__ == "__main__":
 
     assert launch_upi_intent(built_uri, page=_MockAndroidPage()) is True
     assert len(scheduled_tasks) == 1, "Expected async coroutine to be scheduled via page.run_task"
-    # Clean up unawaited inner coroutine from mock test
     coro_obj = scheduled_tasks[0]()
     coro_obj.close()
 
