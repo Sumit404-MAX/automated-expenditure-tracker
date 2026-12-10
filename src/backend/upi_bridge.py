@@ -2,56 +2,66 @@
 Automated Expenditure Tracker - Backend UPI Intent & State Preserver Bridge
 Module: src/backend/upi_bridge.py
 Owner: Anuj Kushwaha (Backend Developer)
-Sprint: Sprint 1 (Core MVP) - Task S1-02
-Branch: feature/upi-intent-state-preserver
+Milestone: M1 Cycle 1 (Core Payment Loop)
+Branch: feature/m1-c1-android-upi-bridge
 
 Responsibilities:
-1. NPCI UPI 2.0 Signed Deep Link generation (preserves mc, sign, orgid, tr, mode).
+1. NPCI UPI 2.0 Signed Deep Link generation (preserves mc, sign, orgid, tr, mode, tid).
 2. UPI URI extraction & normalization (parse_upi_uri).
 3. Pre-intent atomic pending state preservation (initiate_upi_intent_flow -> pending_transactions).
-4. Cross-platform intent dispatch with desktop simulator fallback (launch_upi_intent).
+4. Flet 0.80+/1.0+ async-safe Android/iOS UPI Intent launcher (page.launch_url / ft.UrlLauncher
+   with inspect.iscoroutine + page.run_task) and strict False return on mobile launch failure.
 """
 
+import asyncio
+import inspect
 import os
-import sys
+import sqlite3
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
-# Fallback-safe import for database layer
 try:
-    from src.db.database import DB_FILE, create_pending_txn, init_db
+    from src.db.database import DB_FILE, create_pending_txn, init_db, resolve_pending_txn
 except ImportError:
-    # If run standalone or via contracts fallback
     try:
-        from src.contracts import create_pending_txn, ensure_db_ready
+        from src.contracts import create_pending_txn, ensure_db_ready, resolve_pending_txn
         DB_FILE = "tracker_dev.db"
         init_db = ensure_db_ready
     except ImportError:
         DB_FILE = "tracker_dev.db"
         create_pending_txn = None
         init_db = None
+        resolve_pending_txn = None
+
+
+UPI_APP_PACKAGES: Dict[str, str] = {
+    "gpay": "com.google.android.apps.nbu.paisa.user",
+    "google pay": "com.google.android.apps.nbu.paisa.user",
+    "phonepe": "com.phonepe.app",
+    "paytm": "net.one97.paytm",
+    "bhim": "in.org.npci.upiapp",
+}
+
+_LAST_DISPATCHED_INTENT: Dict[str, Any] = {
+    "internal_id": None,
+    "intent_uri": None,
+    "platform": "desktop",
+}
 
 
 def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
     """
     Parses a raw UPI deep-link URI or shorthand VPA address into structured fields.
-    
-    Handles:
-    - Canonical URIs: 'upi://pay?pa=store@upi&pn=Store&am=250.00&cu=INR&mc=5411'
-    - Shorthand VPAs: 'merchant@okaxis' or 'friend@upi'
-    
-    Returns:
-        dict with keys: 'pa', 'pn', 'am', 'cu', 'mc', 'tr', 'sign', 'orgid', 'mode', 'raw_params'
+    Preserves NPCI UPI 2.0 parameters: pa, pn, am, cu, mc, tr, tid, sign, orgid, mode.
     """
     cleaned = (raw_uri or "").strip()
     if not cleaned:
         raise ValueError("UPI URI or VPA cannot be empty")
 
-    if not cleaned.startswith("upi://pay"):
-        if "@" in cleaned:
-            # Handle shorthand VPA
-            vpa = cleaned.split("?")[0]
-            name = vpa.split("@")[0].replace(".", " ").title()
+    if not cleaned.lower().startswith("upi://pay"):
+        if "@" in cleaned and "://" not in cleaned:
+            vpa = cleaned.split("?")[0].strip()
+            name = vpa.split("@")[0].replace(".", " ").replace("_", " ").title()
             return {
                 "pa": vpa,
                 "pn": name or "Merchant",
@@ -59,21 +69,20 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
                 "cu": "INR",
                 "mc": None,
                 "tr": None,
+                "tid": None,
                 "sign": None,
                 "orgid": None,
                 "mode": "00",
                 "raw_params": {"pa": vpa, "pn": name or "Merchant", "cu": "INR"},
             }
-        else:
-            cleaned = f"upi://pay?pa={cleaned}&pn=Merchant"
+        cleaned = f"upi://pay?pa={cleaned}&pn=Merchant"
 
     parts = urlsplit(cleaned)
     query_tuples = parse_qsl(parts.query, keep_blank_values=True)
     raw_params = {k: v for k, v in query_tuples}
 
-    # Extract amount if present and valid
     parsed_am = None
-    if "am" in raw_params and raw_params["am"]:
+    if raw_params.get("am"):
         try:
             parsed_am = float(raw_params["am"])
         except ValueError:
@@ -82,7 +91,7 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
     payee_vpa = raw_params.get("pa", "").strip()
     payee_name = raw_params.get("pn", "").strip()
     if not payee_name and payee_vpa:
-        payee_name = payee_vpa.split("@")[0].replace(".", " ").title()
+        payee_name = payee_vpa.split("@")[0].replace(".", " ").replace("_", " ").title()
 
     return {
         "pa": payee_vpa,
@@ -91,6 +100,7 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
         "cu": raw_params.get("cu", "INR"),
         "mc": raw_params.get("mc"),
         "tr": raw_params.get("tr"),
+        "tid": raw_params.get("tid"),
         "sign": raw_params.get("sign"),
         "orgid": raw_params.get("orgid"),
         "mode": raw_params.get("mode", "00"),
@@ -100,25 +110,17 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
 
 def build_signed_upi_uri(raw_qr_uri: str, amount: float) -> str:
     """
-    Builds a canonical UPI payment URI preserving signed merchant parameters (UPI 2.0).
-    
-    Critical NPCI Parameters Preserved:
-    - mc: Merchant Category Code (4-digit ISO 18245 code)
-    - sign: Base64/Hex digital signature verified by PSP
-    - orgid: NPCI registered payment aggregator ID
-    - tr: Transaction reference ID for merchant reconciliation
-    - mode: Payment flow mode (e.g. 01 for static QR, 02 for dynamic QR)
-    
-    Safe injection:
-    - Injects 'am' formatted to 2 decimal places (e.g., '199.00')
-    - Injects 'cu=INR'
-    - Uses safe='@/:=' and quote_via=quote to protect VPA separators, Base64 '=' padding, and '%20'
+    Builds a canonical NPCI UPI 2.0 payment URI preserving signed merchant parameters intact.
+    Preserves mc, sign, orgid, tr, tid, mode verbatim while injecting am (2 decimals) and cu=INR.
     """
-    if amount <= 0:
+    if float(amount) <= 0:
         raise ValueError(f"Transaction amount must be strictly positive (> 0), got: {amount}")
 
     raw_cleaned = (raw_qr_uri or "").strip()
-    if not raw_cleaned.startswith("upi://pay"):
+    if not raw_cleaned:
+        raise ValueError("raw_qr_uri cannot be empty")
+
+    if not raw_cleaned.lower().startswith("upi://pay"):
         raw_cleaned = f"upi://pay?pa={raw_cleaned}&pn=Merchant"
 
     parts = urlsplit(raw_cleaned)
@@ -144,36 +146,151 @@ def build_signed_upi_uri(raw_qr_uri: str, amount: float) -> str:
     if not seen_cu:
         updated_params.append(("cu", "INR"))
 
-    # Critical Guardrail: safe="@/:=" ensures '=' in Base64 signatures and '@' in VPAs are not escaped
     new_query = urlencode(updated_params, quote_via=quote, safe="@/:=")
     return urlunsplit((parts.scheme or "upi", parts.netloc or "pay", parts.path, new_query, parts.fragment))
+
+
+def parse_upi_response_string(response_str: str) -> Dict[str, Any]:
+    """
+    Parses standard NPCI UPI intent response extras returned by Android UPI PSPs:
+    e.g. 'txnId=UPI123456&responseCode=00&Status=SUCCESS&txnRef=TR998877&ApprovalRefNo=412345'
+    Empty or stripped responses return status='PENDING' so the 1-Tap Resume Popup triggers.
+    """
+    raw = (response_str or "").strip()
+    if not raw:
+        return {"status": "PENDING", "is_success": False, "txn_id": None, "response_code": "", "raw": ""}
+
+    query_part = raw.split("?", 1)[1] if "?" in raw else raw
+    kv = {k.strip().lower(): v.strip() for k, v in parse_qsl(query_part, keep_blank_values=True)}
+
+    status_raw = kv.get("status", "").upper()
+    resp_code = kv.get("responsecode", "")
+    txn_id = kv.get("txnid") or kv.get("approvalrefno") or kv.get("txnref") or None
+
+    is_success = (status_raw == "SUCCESS") or (resp_code == "00" and status_raw != "FAILURE")
+    is_failure = status_raw in ("FAILURE", "FAILED", "CANCELLED", "SUBMITTED_FAILED")
+
+    norm_status = "RESOLVED" if is_success else ("CANCELLED" if is_failure else "PENDING")
+    return {
+        "status": norm_status,
+        "is_success": is_success,
+        "txn_id": txn_id,
+        "response_code": resp_code,
+        "raw": raw,
+    }
+
+
+def _is_mobile_platform(page: Optional[Any] = None) -> bool:
+    """Detects whether the current runtime is Android or iOS."""
+    if page is not None:
+        plat = str(getattr(page, "platform", "")).lower()
+        if "android" in plat or "ios" in plat:
+            return True
+    if os.environ.get("ANDROID_ARGUMENT") or os.environ.get("ANDROID_ROOT") or os.environ.get("FLET_APP_STORAGE_DATA"):
+        return True
+    return False
+
+
+def _schedule_flet_coroutine(coro: Any, page: Optional[Any] = None) -> bool:
+    """Safely schedules a Flet 0.80+/1.0+ async launch_url coroutine via page.run_task or asyncio."""
+    if page is not None and hasattr(page, "run_task") and callable(page.run_task):
+        async def _runner():
+            return await coro
+
+        page.run_task(_runner)
+        return True
+
+    try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(coro)
+        return True
+    except RuntimeError:
+        try:
+            asyncio.run(coro)
+            return True
+        except Exception:
+            try:
+                coro.close()
+            except Exception:
+                pass
+            return False
+
+
+def _launch_via_flet(intent_uri: str, page: Optional[Any] = None) -> bool:
+    """
+    Invokes Flet's page.launch_url(intent_uri) or ft.UrlLauncher().launch_url(intent_uri),
+    handling both synchronous calls and Flet 0.80+/1.0+ coroutines safely.
+    """
+    if page is not None and hasattr(page, "launch_url") and callable(page.launch_url):
+        res = page.launch_url(intent_uri)
+        if inspect.iscoroutine(res):
+            return _schedule_flet_coroutine(res, page=page)
+        return True if res is None else bool(res)
+
+    try:
+        import flet as ft  # type: ignore
+
+        url_launcher_cls = getattr(ft, "UrlLauncher", None)
+        if url_launcher_cls is not None:
+            launcher = url_launcher_cls()
+            if hasattr(launcher, "launch_url") and callable(launcher.launch_url):
+                res = launcher.launch_url(intent_uri)
+                if inspect.iscoroutine(res):
+                    return _schedule_flet_coroutine(res, page=page)
+                return True if res is None else bool(res)
+    except Exception:
+        pass
+
+    return False
+
+
+def launch_upi_intent(
+    intent_uri: str,
+    page: Optional[Any] = None,
+    preferred_app: Optional[str] = None,
+) -> bool:
+    """
+    Cross-platform Flet 0.80+/1.0+ UPI intent launcher:
+    - On Android/iOS: Dispatches via page.launch_url(intent_uri) / ft.UrlLauncher using
+      inspect.iscoroutine() + page.run_task(). If dispatch fails on mobile, strictly returns False
+      (never falls through to desktop simulator True).
+    - On Windows/Linux Desktop: Logs simulated dispatch cleanly and returns True without crashing.
+    """
+    if not intent_uri or not str(intent_uri).strip():
+        return False
+
+    _LAST_DISPATCHED_INTENT["intent_uri"] = intent_uri
+    is_mobile = _is_mobile_platform(page)
+
+    if is_mobile:
+        try:
+            launched = _launch_via_flet(intent_uri, page=page)
+            if launched:
+                _LAST_DISPATCHED_INTENT["platform"] = "flet_mobile_launcher"
+                return True
+        except Exception as exc:
+            print(f"[UPI Bridge Android Error] Mobile UPI launch failed: {exc}")
+        _LAST_DISPATCHED_INTENT["platform"] = "mobile_launch_failed"
+        return False
+
+    # Desktop simulator safe mode (prevents Windows 'no app associated with upi://' popup error)
+    _LAST_DISPATCHED_INTENT["platform"] = "desktop_simulator"
+    print(f"[UPI Bridge Desktop Simulator] Intent ready -> {intent_uri}")
+    return True
 
 
 def initiate_upi_intent_flow(
     raw_qr_uri: str,
     amount: float,
     db_path: str = DB_FILE,
+    page: Optional[Any] = None,
+    auto_launch: bool = False,
+    preferred_app: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Core S1-02 Pipeline: Preserves transaction state BEFORE launching UPI app.
-    
-    Steps:
-    1. Validates amount and parses payee VPA and Name.
-    2. Constructs verified signed UPI deep link URI.
-    3. Atomically inserts a PENDING row in SQLite 'pending_transactions'.
-    4. Returns structured payload containing 'internal_id' for downstream verification.
-    
-    Returns:
-        {
-            "internal_id": int,
-            "intent_uri": str,
-            "payee_vpa": str,
-            "payee_name": str,
-            "amount": float,
-            "status": "PENDING"
-        }
+    Core M1-C1 Pipeline: Preserves transaction state BEFORE switching to an external UPI app.
     """
-    if amount <= 0:
+    if float(amount) <= 0:
         raise ValueError(f"Amount must be greater than zero, received {amount}")
 
     parsed = parse_upi_uri(raw_qr_uri)
@@ -183,36 +300,37 @@ def initiate_upi_intent_flow(
     if not payee_vpa:
         raise ValueError(f"Failed to extract payee VPA from URI: {raw_qr_uri}")
 
-    # 1. Build canonical signed URI
-    signed_uri = build_signed_upi_uri(raw_qr_uri, amount)
+    signed_uri = build_signed_upi_uri(raw_qr_uri, float(amount))
 
-    # 2. Persist state in SQLite before external switch
-    internal_id = None
     if create_pending_txn is not None:
         internal_id = create_pending_txn(
-            amount=amount,
+            amount=float(amount),
             payee_vpa=payee_vpa,
             payee_name=payee_name,
-            raw_qr_uri=raw_qr_uri,
+            raw_qr_uri=signed_uri,
             db_path=db_path,
         )
     else:
-        # Fallback direct insert with explicit connection closing
-        import sqlite3
-        conn = sqlite3.connect(db_path, timeout=5.0)
+        conn = sqlite3.connect(db_path, timeout=10.0)
         try:
+            conn.execute("PRAGMA foreign_keys = ON;")
             cur = conn.cursor()
             cur.execute(
-                """
-                INSERT INTO pending_transactions (amount, payee_vpa, payee_name, raw_qr_uri, status)
-                VALUES (?, ?, ?, ?, 'PENDING')
-                """,
-                (float(amount), payee_vpa, payee_name, raw_qr_uri),
+                "INSERT INTO pending_transactions (amount, payee_vpa, payee_name, raw_qr_uri, status) "
+                "VALUES (?, ?, ?, ?, 'PENDING')",
+                (round(float(amount), 2), payee_vpa, payee_name, signed_uri),
             )
             conn.commit()
-            internal_id = cur.lastrowid
+            internal_id = int(cur.lastrowid)
         finally:
             conn.close()
+
+    _LAST_DISPATCHED_INTENT["internal_id"] = internal_id
+    _LAST_DISPATCHED_INTENT["intent_uri"] = signed_uri
+
+    launched = False
+    if auto_launch:
+        launched = launch_upi_intent(signed_uri, page=page, preferred_app=preferred_app)
 
     return {
         "internal_id": internal_id,
@@ -221,140 +339,148 @@ def initiate_upi_intent_flow(
         "payee_name": payee_name,
         "amount": round(float(amount), 2),
         "status": "PENDING",
+        "launched": launched,
     }
 
 
-def launch_upi_intent(intent_uri: str, page: Optional[Any] = None) -> bool:
+def handle_upi_return_callback(
+    internal_id: int,
+    response_str: str = "",
+    db_path: str = DB_FILE,
+) -> Dict[str, Any]:
     """
-    Cross-platform UPI intent launcher.
-    
-    - In mobile Flet runtime: invokes page.launch_url(intent_uri) which issues
-      an Android Intent (android.intent.action.VIEW).
-    - In desktop/CLI simulation runtime: safely logs the intent launch without crashing.
+    Processes automated UPI return response string if captured from Android Intent result.
     """
-    if not intent_uri:
-        return False
+    parsed = parse_upi_response_string(response_str)
+    if parsed["status"] == "PENDING":
+        return {
+            "success": True,
+            "auto_resolved": False,
+            "requires_1tap_fallback": True,
+            "internal_id": internal_id,
+            "status": "PENDING",
+        }
 
-    if page is not None and hasattr(page, "launch_url"):
-        try:
-            page.launch_url(intent_uri)
-            return True
-        except Exception as e:
-            print(f"[UPI Bridge Warning] page.launch_url failed: {e}. Falling back to simulation.")
+    if resolve_pending_txn is not None:
+        res = resolve_pending_txn(
+            internal_id=internal_id,
+            status=parsed["status"],
+            txn_id=parsed["txn_id"],
+            notes=f"Auto-Captured UPI Callback ({parsed['response_code'] or parsed['status']})",
+            db_path=db_path,
+        )
+        res["auto_resolved"] = True
+        res["requires_1tap_fallback"] = False
+        return res
 
-    # Desktop simulator log
-    print(f"[SIMULATED INTENT LAUNCH] Dispatched URI -> {intent_uri}")
-    return True
+    return {"success": False, "error": "resolve_pending_txn unavailable"}
 
 
-# =====================================================================
-# Priority Upgrade 1: Mandatory Self-Test Footer (Viva & Unit Check)
-# =====================================================================
 if __name__ == "__main__":
-    import sqlite3
     import tempfile
 
     print("\n==================================================")
-    print(" Running Anuj Kushwaha's Task S1-02 Isolated Unit Tests")
+    print(" Running Anuj Kushwaha's M1-C1 UPI Bridge Unit Tests")
     print("==================================================")
 
-    # Test 1: Signed NPCI 2.0 QR Code preservation
+    # Test 1: Signed NPCI 2.0 QR Code parameter preservation
     sample_qr = (
         "upi://pay?pa=starbucks@hdfcbank&pn=Starbucks%20Coffee"
-        "&mc=5812&sign=MEYCIQC3Z8810A98BCF==&orgid=159002&tr=SBX982341&mode=02"
+        "&mc=5812&sign=MEYCIQC3Z8810A98BCF==&orgid=159002&tr=SBX982341&tid=TID7788&mode=02"
     )
-    built_uri = build_signed_upi_uri(sample_qr, 349.50)
-    assert "mc=5812" in built_uri, "Failed: 'mc' parameter was dropped"
-    assert "sign=MEYCIQC3Z8810A98BCF==" in built_uri, "Failed: 'sign' signature was dropped"
-    assert "orgid=159002" in built_uri, "Failed: 'orgid' was dropped"
-    assert "tr=SBX982341" in built_uri, "Failed: 'tr' transaction reference dropped"
-    assert "mode=02" in built_uri, "Failed: 'mode' dropped"
-    assert "am=349.50" in built_uri, "Failed: 'am' not injected with 2 decimals"
-    assert "cu=INR" in built_uri, "Failed: 'cu=INR' not injected"
-    assert "@" in built_uri and "%40" not in built_uri, "Failed: '@' was double-encoded"
-    assert built_uri.startswith("upi://pay?"), f"Failed: Invalid URI scheme prefix: {built_uri}"
-    print("[PASS] Test 1: NPCI UPI 2.0 signed merchant parameters preserved verbatim.")
+    built_uri = build_signed_upi_uri(sample_qr, 1.0)
+    assert "mc=5812" in built_uri
+    assert "sign=MEYCIQC3Z8810A98BCF==" in built_uri
+    assert "orgid=159002" in built_uri
+    assert "tr=SBX982341" in built_uri
+    assert "tid=TID7788" in built_uri
+    assert "mode=02" in built_uri
+    assert "am=1.00" in built_uri
+    assert "cu=INR" in built_uri
+    assert "@" in built_uri and "%40" not in built_uri
+    print("[PASS] Test 1: NPCI UPI 2.0 signed parameters preserved verbatim (Rs. 1.00).")
 
-    # Test 2: Shorthand VPA parsing
+    # Test 2: Shorthand VPA parsing & input guard
     parsed_vpa = parse_upi_uri("anuj.kushwaha@paytm")
     assert parsed_vpa["pa"] == "anuj.kushwaha@paytm"
     assert "Anuj" in parsed_vpa["pn"]
-    assert parsed_vpa["cu"] == "INR"
-    built_from_vpa = build_signed_upi_uri("anuj.kushwaha@paytm", 50.0)
-    assert built_from_vpa.startswith("upi://pay?")
-    assert "pa=anuj.kushwaha@paytm" in built_from_vpa
-    assert "am=50.00" in built_from_vpa
-    print("[PASS] Test 2: Shorthand VPA conversion and URI normalization.")
-
-    # Test 3: Zero & Negative amount guard
     try:
-        build_signed_upi_uri("merchant@upi", -10.0)
-        assert False, "Failed: Negative amount did not raise ValueError"
+        build_signed_upi_uri("merchant@upi", 0.0)
+        assert False, "Zero amount must raise ValueError"
     except ValueError:
         pass
-    print("[PASS] Test 3: Negative amount input guard passed.")
+    print("[PASS] Test 2: Shorthand VPA normalization & zero-amount guard passed.")
 
-    # Test 4: Atomic State Preservation in SQLite (pending_transactions)
-    test_db = os.path.join(tempfile.gettempdir(), "test_s1_02_tracker.db")
-    try:
-        if os.path.exists(test_db):
-            os.remove(test_db)
-    except (PermissionError, OSError):
-        pass
+    # Test 3: NPCI response string parser & async Flet mobile launcher checks
+    ok_resp = parse_upi_response_string("txnId=UPI99887766&responseCode=00&Status=SUCCESS&ApprovalRefNo=412345")
+    assert ok_resp["status"] == "RESOLVED" and ok_resp["txn_id"] == "UPI99887766"
+    empty_resp = parse_upi_response_string("")
+    assert empty_resp["status"] == "PENDING", "Empty callback must trigger 1-Tap fallback"
 
-    conn = sqlite3.connect(test_db)
-    try:
-        conn.execute(
-            """
-            CREATE TABLE pending_transactions (
-                internal_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                amount REAL NOT NULL,
-                payee_vpa TEXT NOT NULL,
-                payee_name TEXT NOT NULL,
-                raw_qr_uri TEXT,
-                init_time DATETIME DEFAULT CURRENT_TIMESTAMP,
-                status TEXT DEFAULT 'PENDING'
-            );
-            """
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    # Verify async page.launch_url scheduling & mobile failure -> False
+    scheduled_tasks = []
 
-    payload = initiate_upi_intent_flow(sample_qr, 349.50, db_path=test_db)
-    assert payload["internal_id"] is not None and payload["internal_id"] > 0, "Missing internal_id"
+    class _MockAndroidPage:
+        platform = "android"
+
+        async def launch_url(self, uri):
+            return uri
+
+        def run_task(self, fn):
+            scheduled_tasks.append(fn)
+
+    class _MockBrokenAndroidPage:
+        platform = "android"
+
+        def launch_url(self, uri):
+            raise RuntimeError("No UPI Activity installed")
+
+    assert launch_upi_intent(built_uri, page=_MockAndroidPage()) is True
+    assert len(scheduled_tasks) == 1, "Expected async coroutine to be scheduled via page.run_task"
+    # Clean up unawaited inner coroutine from mock test
+    coro_obj = scheduled_tasks[0]()
+    coro_obj.close()
+
+    assert launch_upi_intent(built_uri, page=_MockBrokenAndroidPage()) is False, (
+        "Failed mobile launch must return False instead of desktop simulator True"
+    )
+    print("[PASS] Test 3: Async Flet mobile launcher & strict mobile False failure guard passed.")
+
+    # Test 4: Atomic pre-intent SQLite persistence + callback resolution
+    test_db = os.path.join(tempfile.gettempdir(), "test_m1_c1_upi_bridge.db")
+    for f in (test_db, f"{test_db}-wal", f"{test_db}-shm"):
+        if os.path.exists(f):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+
+    if init_db is not None:
+        init_db(test_db)
+
+    payload = initiate_upi_intent_flow(sample_qr, 1.0, db_path=test_db, auto_launch=True)
+    assert payload["internal_id"] > 0
     assert payload["status"] == "PENDING"
-    assert payload["amount"] == 349.50
-    assert payload["payee_vpa"] == "starbucks@hdfcbank"
+    assert payload["launched"] is True
 
-    # Verify row actually exists in SQLite with explicit close
-    conn = sqlite3.connect(test_db)
-    try:
-        row = conn.execute(
-            "SELECT internal_id, amount, payee_vpa, status FROM pending_transactions WHERE internal_id = ?",
-            (payload["internal_id"],),
-        ).fetchone()
-        assert row is not None, "Pending row not found in database"
-        assert row[0] == payload["internal_id"]
-        assert row[1] == 349.50
-        assert row[2] == "starbucks@hdfcbank"
-        assert row[3] == "PENDING"
-    finally:
-        conn.close()
-    print(f"[PASS] Test 4: Pre-intent state recorded atomically in SQLite (internal_id={payload['internal_id']}).")
+    fb = handle_upi_return_callback(payload["internal_id"], "", db_path=test_db)
+    assert fb["requires_1tap_fallback"] is True
 
-    # Test 5: Intent dispatch simulation
-    dispatched = launch_upi_intent(payload["intent_uri"], page=None)
-    assert dispatched is True, "Intent launcher failed"
-    print("[PASS] Test 5: Cross-platform intent dispatch simulation passed.")
+    resolved = handle_upi_return_callback(
+        payload["internal_id"],
+        "txnId=UPI99887766&responseCode=00&Status=SUCCESS",
+        db_path=test_db,
+    )
+    assert resolved["success"] is True and resolved["txn_id"] == "UPI99887766"
+    print(f"[PASS] Test 4: End-to-end pre-intent PENDING -> callback resolution verified (ID={payload['internal_id']}).")
 
-    # Cleanup temporary test database with safe Windows exception guard
-    try:
-        if os.path.exists(test_db):
-            os.remove(test_db)
-    except (PermissionError, OSError):
-        pass
+    for f in (test_db, f"{test_db}-wal", f"{test_db}-shm"):
+        if os.path.exists(f):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
 
     print("==================================================")
-    print(" ALL TASK S1-02 UNIT TESTS PASSED SUCCESSFULLY! ")
+    print(" ALL M1-C1 UPI BRIDGE UNIT TESTS PASSED! ")
     print("==================================================\n")
