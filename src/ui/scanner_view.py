@@ -1,12 +1,12 @@
 """
 src/ui/scanner_view.py
-Saurabh Yadav (Frontend UI - Task S1-03)
-Flet 1.0+/0.80+ Dark-Mode QR / VPA Scanner & UPI 2.0 Intent Launcher UI:
-- 4 Interactive Indian Merchant QR Presets (Signed NPCI QR, Anomaly Spike, Metro, Tier-3 Kirana)
-- Payee VPA, Payee Name & Amount (INR) Inputs with Real-Time Validation
-- Preferred UPI App Selector Chips (GPay, PhonePe, Paytm, BHIM)
-- Live Pre-Payment Intelligence Card (3-Tier Auto-Tag + Z-Score Check + Signed URI Inspector)
-- Dual Execution Buttons: Launch UPI App (Save Pending) & Instant Pay & Verify
+Saurabh Yadav (Frontend UI - M1 Cycle 1: Camera QR Scan + Merchant Verify & Amount)
+Locked Moodboard Palette:
+- BG #010a07 | Card #0D1915 | Border #1E332B | Text #e1fbf0
+- Primary #7decba | Secondary #143d88 | Accent #3521de
+Option A Linear 2-Step Flow (1-Screen-1-Action):
+- Step 1 (SCAN): Dark QR Viewfinder with minimal mint corner brackets + compact bottom action bar
+- Step 2 (VERIFY): Verified Merchant Card + Giant Centered Amount Input + Single Pay via UPI App CTA
 """
 
 import urllib.parse
@@ -14,84 +14,88 @@ import flet as ft
 from src.contracts import (
     build_signed_upi_uri,
     categorize_transaction,
-    create_pending_txn,
     detect_spending_anomaly,
     ensure_db_ready,
-    resolve_pending_txn,
+    initiate_upi_intent_flow,
+    launch_upi_intent,
+    parse_upi_uri,
 )
 
+# ============================================================================
+# 1. LOCKED M1 DARK FINTECH PALETTE & FLET 1.0+ HELPERS
+# ============================================================================
+BG = "#010a07"
+CARD = "#0D1915"
+BORDER = "#1E332B"
+TEXT = "#e1fbf0"
+MUTED = "#7FA396"
+PRIMARY = "#7decba"
+SECONDARY = "#143d88"
+ACCENT = "#3521de"
+WARN = "#F59E0B"
+DANGER = "#EF4444"
 
-# ============================================================================
-# 1. FLET 1.0+ / 0.80+ BULLETPROOF LAYOUT HELPERS (No deprecated APIs)
-# ============================================================================
+TEST_QR_PRESETS = [
+    (
+        "Chai Point (Signed UPI 2.0)",
+        "upi://pay?pa=chaipoint@icici&pn=Chai%20Point&mc=5411&tid=TXN102938&tr=TR998877&sign=MEYCIQC3x...&orgid=159981&mode=02",
+    ),
+    (
+        "Delhi Metro DMRC",
+        "upi://pay?pa=dmrc.metro@axis&pn=Delhi%20Metro%20DMRC&mc=4111&orgid=159002&mode=02",
+    ),
+    (
+        "Zomato (Food)",
+        "upi://pay?pa=zomato@icici&pn=Zomato&mc=5812&sign=ZOMATO_SIG&orgid=4001&mode=02",
+    ),
+    (
+        "Gupta Kirana (First-Time VPA)",
+        "upi://pay?pa=guptakirana@sbi&pn=Gupta%20Store&mc=5411&mode=02",
+    ),
+]
+
+
 def _pad(left: float = 0, top: float = 0, right: float = 0, bottom: float = 0) -> ft.Padding:
-    """Returns Flet 1.0+/0.80+ ft.Padding without calling removed ft.padding.only."""
+    """Returns Flet 1.0+ ft.Padding without deprecated ft.padding.only."""
     return ft.Padding(left=left, top=top, right=right, bottom=bottom)
 
 
-def _border(color: str = "#334155", width: float = 1.0) -> ft.Border:
-    """Returns Flet 1.0+/0.80+ 4-sided ft.Border without calling removed ft.border.all."""
+def _border(color: str = BORDER, width: float = 1.0) -> ft.Border:
+    """Returns Flet 1.0+ 4-sided ft.Border without deprecated ft.border.all."""
     side = ft.BorderSide(width=width, color=color)
     return ft.Border(left=side, top=side, right=side, bottom=side)
 
 
-def _safe_btn(
-    label: str,
-    on_click_handler,
-    bgcolor: str = "#2563EB",
-    text_color: str = "#FFFFFF",
-    expand: bool = False,
-) -> ft.Container:
-    """Interactive dark-mode pill button compatible across Flet 0.80+ and 1.0.4."""
+def _corner_bracket(top: bool, left: bool) -> ft.Container:
+    """Builds a minimal mint-teal QR viewfinder corner bracket using Flet 1.0+ ft.Border."""
+    stroke = ft.BorderSide(width=3.0, color=PRIMARY)
+    none_side = ft.BorderSide(width=0, color="transparent")
     return ft.Container(
-        content=ft.Text(
-            label,
-            size=12,
-            weight=ft.FontWeight.BOLD,
-            color=text_color,
-            text_align=ft.TextAlign.CENTER,
+        width=26,
+        height=26,
+        border=ft.Border(
+            top=stroke if top else none_side,
+            bottom=stroke if not top else none_side,
+            left=stroke if left else none_side,
+            right=stroke if not left else none_side,
         ),
-        bgcolor=bgcolor,
-        padding=_pad(12, 9, 12, 9),
-        border_radius=8,
-        on_click=on_click_handler,
-        expand=expand,
-        alignment=getattr(ft.alignment, "center", None),
     )
 
 
-def _safe_outlined_btn(
-    label: str,
-    on_click_handler,
-    border_color: str = "#475569",
-    text_color: str = "#E2E8F0",
-    expand: bool = False,
-) -> ft.Container:
-    """Outlined preset button for simulating merchant QR scans."""
-    return ft.Container(
-        content=ft.Text(
-            label,
-            size=11,
-            weight=ft.FontWeight.W_600,
-            color=text_color,
-            text_align=ft.TextAlign.CENTER,
-        ),
-        bgcolor="#0F172A",
-        border=_border(border_color, 1.0),
-        padding=_pad(10, 7, 10, 7),
-        border_radius=8,
-        on_click=on_click_handler,
-        expand=expand,
-        alignment=getattr(ft.alignment, "center", None),
-    )
+def _center_align():
+    if hasattr(ft, "Alignment"):
+        try:
+            return ft.Alignment(0, 0)
+        except Exception:
+            pass
+    return getattr(ft.alignment, "center", None)
 
 
-def _notify(page: ft.Page, message: str, bgcolor: str = "#10B981") -> None:
-    """Displays a SnackBar across both Flet 1.0+ and legacy overlay."""
+def _notify(page: ft.Page, message: str, bgcolor: str = CARD) -> None:
     if page is None:
         return
     snack = ft.SnackBar(
-        content=ft.Text(message, color="#FFFFFF", size=12, weight=ft.FontWeight.W_600),
+        content=ft.Text(message, color=TEXT, size=12, weight=ft.FontWeight.W_600),
         bgcolor=bgcolor,
         open=True,
     )
@@ -104,11 +108,12 @@ def _notify(page: ft.Page, message: str, bgcolor: str = "#10B981") -> None:
 
 
 def _switch_main_tab(page: ft.Page, tab_index: int) -> None:
-    """Switches bottom navigation tab inside main.py shell after payment action."""
+    """Switches bottom navigation tab inside main.py shell (SafeArea-aware)."""
     if page is None:
         return
     try:
-        root_col = page.controls[0]
+        root = page.controls[0]
+        root_col = getattr(root, "content", root)
         nav_bar = root_col.controls[2]
         nav_bar.selected_index = tab_index
         if callable(getattr(nav_bar, "on_change", None)):
@@ -119,351 +124,561 @@ def _switch_main_tab(page: ft.Page, tab_index: int) -> None:
         pass
 
 
+def _primary_btn(label: str, on_click, height: float = 50, expand: bool = True) -> ft.Container:
+    return ft.Container(
+        content=ft.Text(
+            label,
+            size=14,
+            weight=ft.FontWeight.BOLD,
+            color=BG,
+            text_align=ft.TextAlign.CENTER,
+            no_wrap=True,
+        ),
+        bgcolor=PRIMARY,
+        height=height,
+        padding=_pad(16, 0, 16, 0),
+        border_radius=12,
+        on_click=on_click,
+        expand=expand,
+        alignment=_center_align(),
+    )
+
+
+def _action_pill(icon, label: str, on_click, active: bool = False) -> ft.Container:
+    return ft.Container(
+        content=ft.Row(
+            [
+                ft.Icon(icon, size=16, color=TEXT if active else PRIMARY),
+                ft.Text(
+                    label,
+                    size=11,
+                    weight=ft.FontWeight.W_600,
+                    color=TEXT,
+                    no_wrap=True,
+                ),
+            ],
+            spacing=6,
+            alignment=ft.MainAxisAlignment.CENTER,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+        height=40,
+        padding=_pad(12, 0, 12, 0),
+        bgcolor=SECONDARY if active else CARD,
+        border=_border(ACCENT if active else BORDER, 1.0),
+        border_radius=10,
+        on_click=on_click,
+        expand=True,
+        alignment=_center_align(),
+    )
+
+
 # ============================================================================
-# 2. PRIMARY VIEW BUILDER: build_scanner_view(page) -> ft.Control
+# 2. PRIMARY VIEW BUILDER: build_scanner_view(page=None) -> ft.Control
 # ============================================================================
 def build_scanner_view(page: ft.Page = None) -> ft.Control:
     """
-    Builds the Sprint 1 QR Scanner & UPI 2.0 Intent Payment View.
-    Called dynamically by main.py: build_scanner_view(page).
+    M1 Cycle 1 Two-Step Payment Flow (Option A — 1-Screen-1-Action):
+    - Step 1 ('SCAN'): Camera QR Scan Viewfinder + compact bottom strip (Flash, Enter UPI ID, Test QR)
+    - Step 2 ('VERIFY'): Merchant Verify Card + Giant Centered Amount + Pay via UPI App CTA
     """
     ensure_db_ready()
+    root_holder = ft.Container(expand=True, bgcolor=BG, padding=_pad(14, 14, 14, 14))
 
-    selected_app = ["GPay"]
-    raw_qr_state = [
-        "upi://pay?pa=chaipoint@icici&pn=Chai%20Point&mc=5411&tid=TXN102938&tr=TR998877&sign=MEYCIQC3x...&orgid=159981&mode=02"
-    ]
+    state = {
+        "step": "SCAN",  # "SCAN" | "VERIFY"
+        "flash_on": False,
+        "show_manual": False,
+        "show_test_qr": False,
+        "raw_qr": "",
+        "payee_vpa": "",
+        "payee_name": "",
+        "is_signed": False,
+        "amount_str": "",
+        "note": "",
+    }
 
-    vpa_tf = ft.TextField(
-        label="Merchant / Payee VPA",
-        value="chaipoint@icici",
-        text_size=12,
-        height=46,
-        color="#FFFFFF",
-        bgcolor="#0F172A",
-        border_color="#334155",
-        expand=True,
-    )
-    name_tf = ft.TextField(
-        label="Payee Name",
-        value="Chai Point",
-        text_size=12,
-        height=46,
-        color="#FFFFFF",
-        bgcolor="#0F172A",
-        border_color="#334155",
-        expand=True,
-    )
-    amt_tf = ft.TextField(
-        label="Amount (INR)",
-        value="250.00",
-        text_size=14,
-        height=46,
-        color="#FFFFFF",
-        bgcolor="#0F172A",
-        border_color="#38BDF8",
-    )
-
-    preview_tag_txt = ft.Text("", size=11, weight=ft.FontWeight.BOLD, color="#10B981")
-    preview_anom_txt = ft.Text("", size=11, color="#94A3B8")
-    uri_txt = ft.Text("", size=10, color="#38BDF8", selectable=True)
-    app_chips_row = ft.Row(spacing=6)
-
-    def _parse_amount() -> float:
-        try:
-            val = float(amt_tf.value.strip() or 0.0)
-            return max(0.0, val)
-        except ValueError:
-            return 0.0
-
-    def refresh_live_preview(*_) -> None:
-        amt = _parse_amount()
-        vpa = (vpa_tf.value or "").strip() or "merchant@upi"
-        name = (name_tf.value or "").strip() or "Merchant"
-
-        # 1. Build Signed UPI 2.0 URI preserving mc, sign, orgid, tr, mode
-        base_qr = (
-            raw_qr_state[0]
-            if f"pa={vpa}" in raw_qr_state[0]
-            else f"upi://pay?pa={vpa}&pn={urllib.parse.quote(name)}&mc=0000&mode=02"
-        )
-        signed_uri = build_signed_upi_uri(base_qr, amt)
-        uri_txt.value = signed_uri
-
-        # 2. Live 3-Tier Categorization & Safe Z-Score Anomaly Preview
-        tag = categorize_transaction(vpa, name)
-        anom = detect_spending_anomaly(tag["category_id"], amt)
-
-        tier_label = tag.get("tier", "Auto-Matched")
-        preview_tag_txt.value = f"🏷️ Category: {tag['category_name']} • {tier_label}"
-        preview_tag_txt.color = "#F59E0B" if tag.get("needs_user_tag") else "#10B981"
-
-        if anom.get("is_anomaly"):
-            preview_anom_txt.value = f"⚠️ Z-SCORE SPIKE ALERT: {anom.get('reason')} (Z={anom.get('z_score')})"
-            preview_anom_txt.color = "#EF4444"
-        else:
-            preview_anom_txt.value = f"✓ Spend Pace Normal: {anom.get('reason')}"
-            preview_anom_txt.color = "#94A3B8"
-
-        if page is not None:
-            page.update()
-
-    def apply_preset(vpa: str, name: str, amount_str: str, raw_qr: str) -> None:
-        vpa_tf.value = vpa
-        name_tf.value = name
-        amt_tf.value = amount_str
-        raw_qr_state[0] = raw_qr
-        refresh_live_preview()
-
-    vpa_tf.on_change = refresh_live_preview
-    name_tf.on_change = refresh_live_preview
-    amt_tf.on_change = refresh_live_preview
-
-    def select_upi_app(app_name: str) -> None:
-        selected_app[0] = app_name
-        build_app_chips()
-        if page is not None:
-            page.update()
-
-    def build_app_chips() -> None:
-        app_chips_row.controls.clear()
-        for app_name in ("GPay", "PhonePe", "Paytm", "BHIM"):
-            is_active = selected_app[0] == app_name
-            app_chips_row.controls.append(
-                ft.Container(
-                    content=ft.Text(
-                        f"{'✓ ' if is_active else ''}{app_name}",
-                        size=11,
-                        weight=ft.FontWeight.BOLD,
-                        color="#FFFFFF" if is_active else "#94A3B8",
-                    ),
-                    bgcolor="#2563EB" if is_active else "#0F172A",
-                    border=_border("#38BDF8" if is_active else "#334155", 1.0),
-                    padding=_pad(10, 6, 10, 6),
-                    border_radius=6,
-                    on_click=lambda e, a=app_name: select_upi_app(a),
-                )
-            )
-
-    def on_launch_pending_click(e) -> None:
-        amt = _parse_amount()
-        if amt <= 0:
-            _notify(page, "Enter a valid amount > Rs. 0 before launching UPI!", "#EF4444")
+    def _enter_verify_from_qr(raw_input: str) -> None:
+        raw_clean = (raw_input or "").strip()
+        if not raw_clean:
+            _notify(page, "Scan a UPI QR or enter a valid UPI ID.", DANGER)
             return
-        vpa = vpa_tf.value.strip() or "merchant@upi"
-        name = name_tf.value.strip() or "Merchant"
-        pid = create_pending_txn(amt, vpa, name, uri_txt.value)
-        _notify(
-            page,
-            f"Pending #{pid} saved & {selected_app[0]} intent launched! Verify in 1-Tap on Home tab.",
-            "#F59E0B",
-        )
-        _switch_main_tab(page, 0)
-
-    def on_instant_pay_click(e) -> None:
-        amt = _parse_amount()
-        if amt <= 0:
-            _notify(page, "Enter a valid amount > Rs. 0 to simulate payment!", "#EF4444")
+        parsed = parse_upi_uri(raw_clean)
+        vpa = str(parsed.get("pa") or "").strip()
+        if "@" not in vpa:
+            _notify(page, "Invalid UPI ID. Expected format like merchant@upi.", DANGER)
             return
-        vpa = vpa_tf.value.strip() or "merchant@upi"
-        name = name_tf.value.strip() or "Merchant"
-        pid = create_pending_txn(amt, vpa, name, uri_txt.value)
-        resolve_pending_txn(pid, status="RESOLVED", notes=f"Paid via {selected_app[0]}")
-        _notify(page, f"Paid Rs. {amt:,.2f} to {name} via {selected_app[0]}!", "#10B981")
-        _switch_main_tab(page, 0)
+        name = urllib.parse.unquote(str(parsed.get("pn") or "Merchant")).strip() or "Merchant"
+        am_val = float(parsed.get("am") or 0.0)
+        has_sig = bool(parsed.get("sign") or parsed.get("orgid"))
 
-    build_app_chips()
-    refresh_live_preview()
+        state["raw_qr"] = raw_clean if "://" in raw_clean else f"upi://pay?pa={vpa}&pn={urllib.parse.quote(name)}&mc=0000&mode=02"
+        state["payee_vpa"] = vpa
+        state["payee_name"] = name
+        state["is_signed"] = has_sig
+        state["amount_str"] = f"{am_val:.2f}" if am_val > 0 else ""
+        state["note"] = ""
+        state["step"] = "VERIFY"
+        state["show_manual"] = False
+        state["show_test_qr"] = False
+        render_step()
 
-    controls_list = [
-        # --- 0. ACTIVE LIVE MODULE BANNER ---
-        ft.Container(
-            content=ft.Row(
-                [
-                    ft.Text(
-                        "🟢 [LIVE MODULE] Saurabh Yadav • QR Scanner & UPI Intent UI (S1-03)",
-                        size=11,
-                        weight=ft.FontWeight.BOLD,
-                        color="#10B981",
-                        expand=True,
-                    ),
-                    ft.Text("UPI 2.0 Signed", size=10, color="#38BDF8"),
-                ],
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-            ),
-            padding=_pad(10, 6, 10, 6),
-            bgcolor="#0F172A",
-            border=_border("#10B981", 1.0),
-            border_radius=8,
-        ),
-        # --- 1. SIMULATED QR CAMERA VIEWFINDER & MERCHANT PRESETS ---
-        ft.Container(
+    # ------------------------------------------------------------------------
+    # SCREEN 2: CAMERA QR SCAN (Step 1)
+    # ------------------------------------------------------------------------
+    def _build_scan_step() -> ft.Control:
+        manual_tf = ft.TextField(
+            label="Paste UPI QR URI or Enter UPI ID (e.g. name@okaxis)",
+            value="",
+            text_size=12,
+            height=46,
+            color=TEXT,
+            bgcolor=BG,
+            border_color=BORDER,
+            focused_border_color=ACCENT,
+        )
+
+        # Minimal Dark QR Viewfinder with Corner Brackets
+        viewfinder_frame = ft.Container(
+            width=220,
+            height=220,
+            bgcolor=BG,
+            border=_border(BORDER, 1.0),
+            border_radius=16,
+            padding=_pad(12, 12, 12, 12),
             content=ft.Column(
                 [
                     ft.Row(
-                        [
-                            ft.Text("📷 UPI 2.0 Signed QR Viewfinder", size=13, weight=ft.FontWeight.BOLD, color="#38BDF8"),
-                            ft.Text("NPCI Cryptographic Mode", size=10, color="#10B981"),
-                        ],
+                        [_corner_bracket(True, True), _corner_bracket(True, False)],
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     ),
+                    ft.Column(
+                        [
+                            ft.Icon(ft.Icons.QR_CODE_SCANNER, size=56, color=PRIMARY),
+                            ft.Text(
+                                "Align UPI QR inside frame",
+                                size=12,
+                                weight=ft.FontWeight.W_600,
+                                color=TEXT,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                            ft.Text(
+                                "Flash ON" if state["flash_on"] else "Ready to scan",
+                                size=10,
+                                color=PRIMARY if state["flash_on"] else MUTED,
+                                text_align=ft.TextAlign.CENTER,
+                            ),
+                        ],
+                        spacing=6,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row(
+                        [_corner_bracket(False, True), _corner_bracket(False, False)],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                    ),
+                ],
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                expand=True,
+            ),
+        )
+
+        viewfinder_card = ft.Container(
+            expand=True,
+            bgcolor=CARD,
+            border=_border(BORDER, 1.0),
+            border_radius=16,
+            alignment=_center_align(),
+            padding=_pad(16, 20, 16, 20),
+            content=ft.Column(
+                [
+                    viewfinder_frame,
                     ft.Text(
-                        "Tap a preset merchant QR below to test signed parameters, Z-Score spikes, or Tier-3 tags:",
+                        "Supports signed NPCI UPI 2.0 merchant QRs",
                         size=11,
-                        color="#94A3B8",
-                    ),
-                    ft.Row(
-                        [
-                            _safe_outlined_btn(
-                                "☕ Chai Point (Signed)",
-                                lambda e: apply_preset(
-                                    "chaipoint@icici",
-                                    "Chai Point",
-                                    "250.00",
-                                    "upi://pay?pa=chaipoint@icici&pn=Chai%20Point&mc=5411&tid=TXN102938&tr=TR998877&sign=MEYCIQC3x...&orgid=159981&mode=02",
-                                ),
-                                border_color="#10B981",
-                                text_color="#10B981",
-                                expand=True,
-                            ),
-                            _safe_outlined_btn(
-                                "🍔 Zomato (Z-Spike)",
-                                lambda e: apply_preset(
-                                    "zomato@icici",
-                                    "Zomato",
-                                    "3800.00",
-                                    "upi://pay?pa=zomato@icici&pn=Zomato&mc=5812&sign=ZOMATO_SIG&orgid=4001&mode=02",
-                                ),
-                                border_color="#EF4444",
-                                text_color="#EF4444",
-                                expand=True,
-                            ),
-                        ],
-                        spacing=6,
-                    ),
-                    ft.Row(
-                        [
-                            _safe_outlined_btn(
-                                "🚇 DMRC Metro",
-                                lambda e: apply_preset(
-                                    "dmrc.metro@axis",
-                                    "Delhi Metro DMRC",
-                                    "60.00",
-                                    "upi://pay?pa=dmrc.metro@axis&pn=Delhi%20Metro&mc=4111&orgid=159002&mode=02",
-                                ),
-                                border_color="#38BDF8",
-                                text_color="#38BDF8",
-                                expand=True,
-                            ),
-                            _safe_outlined_btn(
-                                "🆕 Gupta Kirana (Tier 3)",
-                                lambda e: apply_preset(
-                                    "guptakirana@sbi",
-                                    "Gupta Store XYZ",
-                                    "340.00",
-                                    "upi://pay?pa=guptakirana@sbi&pn=Gupta%20Store&mc=5411&mode=02",
-                                ),
-                                border_color="#F59E0B",
-                                text_color="#F59E0B",
-                                expand=True,
-                            ),
-                        ],
-                        spacing=6,
+                        color=MUTED,
+                        text_align=ft.TextAlign.CENTER,
                     ),
                 ],
-                spacing=8,
+                spacing=14,
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             ),
-            padding=_pad(12, 12, 12, 12),
-            bgcolor="#1E293B",
-            border=_border("#38BDF8", 1.2),
-            border_radius=10,
-        ),
-        # --- 2. VPA, PAYEE NAME, AMOUNT & PREFERRED UPI APP FORM ---
-        ft.Container(
-            content=ft.Column(
-                [
-                    ft.Row([vpa_tf, name_tf], spacing=8),
-                    amt_tf,
-                    ft.Text("Select Preferred UPI App:", size=11, color="#94A3B8"),
-                    app_chips_row,
-                ],
-                spacing=8,
-            ),
-            padding=_pad(12, 12, 12, 12),
-            bgcolor="#1E293B",
-            border=_border("#334155", 1.0),
-            border_radius=10,
-        ),
-        # --- 3. LIVE PRE-PAYMENT INTELLIGENCE & SIGNED URI INSPECTOR ---
-        ft.Container(
-            content=ft.Column(
-                [
-                    ft.Text(
-                        "🔍 Pre-Payment Intelligence & Signed URI Inspector",
-                        size=12,
-                        weight=ft.FontWeight.BOLD,
-                        color="#F8FAFC",
-                    ),
-                    preview_tag_txt,
-                    preview_anom_txt,
-                    ft.Container(
-                        content=uri_txt,
-                        padding=_pad(8, 8, 8, 8),
-                        bgcolor="#0F172A",
-                        border=_border("#334155", 1.0),
-                        border_radius=6,
-                    ),
-                ],
-                spacing=5,
-            ),
-            padding=_pad(12, 12, 12, 12),
-            bgcolor="#1E293B",
-            border=_border("#334155", 1.0),
-            border_radius=10,
-        ),
-        # --- 4. DUAL PAYMENT EXECUTION BUTTONS ---
-        ft.Row(
-            [
-                _safe_btn(
-                    "🚀 Launch UPI (Save Pending)",
-                    on_launch_pending_click,
-                    bgcolor="#F59E0B",
-                    text_color="#0B0F19",
-                    expand=True,
+        )
+
+        def toggle_flash(e):
+            state["flash_on"] = not state["flash_on"]
+            render_step()
+
+        def toggle_manual(e):
+            state["show_manual"] = not state["show_manual"]
+            if state["show_manual"]:
+                state["show_test_qr"] = False
+            render_step()
+
+        def toggle_test_qr(e):
+            state["show_test_qr"] = not state["show_test_qr"]
+            if state["show_test_qr"]:
+                state["show_manual"] = False
+            render_step()
+
+        extra_panel = ft.Container()
+        if state["show_manual"]:
+            extra_panel = ft.Container(
+                padding=_pad(12, 12, 12, 12),
+                bgcolor=CARD,
+                border=_border(ACCENT, 1.0),
+                border_radius=12,
+                content=ft.Column(
+                    [
+                        manual_tf,
+                        _primary_btn("Verify Merchant", lambda e: _enter_verify_from_qr(manual_tf.value), height=44),
+                    ],
+                    spacing=10,
                 ),
-                _safe_btn(
-                    "⚡ Instant Pay & Verify",
-                    on_instant_pay_click,
-                    bgcolor="#10B981",
-                    text_color="#0B0F19",
-                    expand=True,
+            )
+        elif state["show_test_qr"]:
+            preset_tiles = [
+                ft.Container(
+                    padding=_pad(12, 9, 12, 9),
+                    bgcolor=BG,
+                    border=_border(BORDER, 1.0),
+                    border_radius=10,
+                    on_click=lambda e, qr=qr_uri: _enter_verify_from_qr(qr),
+                    content=ft.Row(
+                        [
+                            ft.Icon(ft.Icons.QR_CODE_SCANNER, size=16, color=PRIMARY),
+                            ft.Text(label, size=12, weight=ft.FontWeight.W_600, color=TEXT, expand=True, no_wrap=True),
+                        ],
+                        spacing=8,
+                    ),
+                )
+                for label, qr_uri in TEST_QR_PRESETS
+            ]
+            extra_panel = ft.Container(
+                padding=_pad(12, 10, 12, 10),
+                bgcolor=CARD,
+                border=_border(BORDER, 1.0),
+                border_radius=12,
+                content=ft.Column(
+                    [
+                        ft.Text("Select Sample UPI QR (Desktop / Playtest)", size=11, color=MUTED),
+                        *preset_tiles,
+                    ],
+                    spacing=6,
+                ),
+            )
+
+        return ft.Column(
+            [
+                ft.Row(
+                    [
+                        ft.Text("Scan UPI QR", size=18, weight=ft.FontWeight.BOLD, color=TEXT, expand=True),
+                        ft.Text("Step 1 of 2", size=11, color=MUTED),
+                    ],
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                viewfinder_card,
+                extra_panel,
+                ft.Row(
+                    [
+                        _action_pill(
+                            ft.Icons.FLASHLIGHT_ON if state["flash_on"] else ft.Icons.FLASHLIGHT_OFF,
+                            "Flash",
+                            toggle_flash,
+                            active=state["flash_on"],
+                        ),
+                        _action_pill(
+                            ft.Icons.KEYBOARD,
+                            "UPI ID",
+                            toggle_manual,
+                            active=state["show_manual"],
+                        ),
+                        _action_pill(
+                            ft.Icons.SCIENCE_OUTLINED,
+                            "Test QR",
+                            toggle_test_qr,
+                            active=state["show_test_qr"],
+                        ),
+                    ],
+                    spacing=8,
                 ),
             ],
-            spacing=8,
-        ),
-    ]
+            spacing=12,
+            expand=True,
+        )
 
-    return ft.Container(
-        expand=True,
-        padding=_pad(14, 14, 14, 14),
-        content=ft.ListView(controls=controls_list, spacing=10, expand=True),
-    )
+    # ------------------------------------------------------------------------
+    # SCREEN 3: MERCHANT VERIFY & AMOUNT (Step 2)
+    # ------------------------------------------------------------------------
+    def _build_verify_step() -> ft.Control:
+        vpa = state["payee_vpa"]
+        name = state["payee_name"]
+        tag_info = categorize_transaction(vpa, name)
+        cat_id = int(tag_info.get("category_id", 6))
+        cat_name = str(tag_info.get("category_name", "Uncategorized"))
+
+        anomaly_banner = ft.Container(visible=False)
+        cta_label = ft.Text(
+            "Pay via UPI App",
+            size=14,
+            weight=ft.FontWeight.BOLD,
+            color=BG,
+            text_align=ft.TextAlign.CENTER,
+            no_wrap=True,
+        )
+
+        def _parse_amt(val_str: str) -> float:
+            try:
+                return max(0.0, float((val_str or "").strip()))
+            except ValueError:
+                return 0.0
+
+        def _on_amount_change(e=None):
+            amt_val = _parse_amt(amt_tf.value)
+            state["amount_str"] = amt_tf.value or ""
+            cta_label.value = f"Pay ₹{amt_val:,.2f} via UPI App" if amt_val > 0 else "Pay via UPI App"
+
+            if amt_val > 0:
+                anom = detect_spending_anomaly(cat_id, amt_val)
+                if anom.get("is_anomaly"):
+                    anomaly_banner.visible = True
+                    anomaly_banner.content = ft.Row(
+                        [
+                            ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=16, color=DANGER),
+                            ft.Text(
+                                f"Unusual spend: {anom.get('reason', 'High amount')}",
+                                size=11,
+                                weight=ft.FontWeight.W_600,
+                                color=TEXT,
+                                expand=True,
+                            ),
+                        ],
+                        spacing=8,
+                    )
+                else:
+                    anomaly_banner.visible = False
+            else:
+                anomaly_banner.visible = False
+
+            if page is not None:
+                page.update()
+
+        amt_tf = ft.TextField(
+            value=state["amount_str"],
+            hint_text="0",
+            text_size=36,
+            text_align=ft.TextAlign.CENTER,
+            color=TEXT,
+            bgcolor="transparent",
+            border_color="transparent",
+            focused_border_color=ACCENT,
+            cursor_color=PRIMARY,
+            keyboard_type=getattr(ft.KeyboardType, "NUMBER", None),
+            on_change=_on_amount_change,
+            width=220,
+        )
+
+        note_tf = ft.TextField(
+            value=state["note"],
+            hint_text="Add a note (optional)",
+            text_size=12,
+            height=44,
+            color=TEXT,
+            bgcolor=CARD,
+            border_color=BORDER,
+            focused_border_color=ACCENT,
+            border_radius=10,
+            on_change=lambda e: state.__setitem__("note", e.control.value or ""),
+        )
+
+        anomaly_banner.padding = _pad(12, 8, 12, 8)
+        anomaly_banner.bgcolor = CARD
+        anomaly_banner.border = _border(DANGER, 1.0)
+        anomaly_banner.border_radius = 10
+
+        def on_back(e):
+            state["step"] = "SCAN"
+            render_step()
+
+        def on_pay_via_upi(e):
+            amt_val = _parse_amt(amt_tf.value)
+            if amt_val <= 0:
+                _notify(page, "Enter a valid amount greater than ₹0.", DANGER)
+                return
+            try:
+                flow = initiate_upi_intent_flow(state["raw_qr"], amt_val)
+                launch_upi_intent(flow["intent_uri"], page=page)
+            except Exception as exc:
+                _notify(page, f"Could not launch UPI intent: {exc}", DANGER)
+                return
+
+            _notify(
+                page,
+                f"Launching UPI app for ₹{amt_val:,.2f} to {name}. Confirm on return.",
+                CARD,
+            )
+            state["step"] = "SCAN"
+            state["amount_str"] = ""
+            _switch_main_tab(page, 0)
+
+        # Initialize CTA label & anomaly state if QR pre-filled an amount
+        _on_amount_change()
+
+        overflow_ellipsis = getattr(ft.TextOverflow, "ELLIPSIS", None)
+        verified_badge = (
+            ft.Icon(ft.Icons.VERIFIED, size=15, color=PRIMARY, tooltip="NPCI Signed UPI 2.0 QR")
+            if state["is_signed"]
+            else ft.Container()
+        )
+
+        merchant_card = ft.Container(
+            padding=_pad(14, 14, 14, 14),
+            bgcolor=CARD,
+            border=_border(BORDER, 1.0),
+            border_radius=14,
+            content=ft.Row(
+                [
+                    ft.Container(
+                        width=42,
+                        height=42,
+                        bgcolor=SECONDARY,
+                        border_radius=21,
+                        alignment=_center_align(),
+                        content=ft.Text(
+                            name[:1].upper() if name else "M",
+                            size=16,
+                            weight=ft.FontWeight.BOLD,
+                            color=TEXT,
+                        ),
+                    ),
+                    ft.Column(
+                        [
+                            ft.Row(
+                                [
+                                    ft.Text(
+                                        name,
+                                        size=15,
+                                        weight=ft.FontWeight.BOLD,
+                                        color=TEXT,
+                                        max_lines=1,
+                                        overflow=overflow_ellipsis,
+                                        expand=True,
+                                    ),
+                                    verified_badge,
+                                ],
+                                spacing=6,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            ft.Text(
+                                vpa,
+                                size=11,
+                                color=MUTED,
+                                max_lines=1,
+                                overflow=overflow_ellipsis,
+                            ),
+                        ],
+                        spacing=2,
+                        expand=True,
+                    ),
+                    ft.Container(
+                        content=ft.Text(
+                            cat_name,
+                            size=10,
+                            weight=ft.FontWeight.W_600,
+                            color=TEXT,
+                            no_wrap=True,
+                        ),
+                        bgcolor=SECONDARY,
+                        padding=_pad(8, 4, 8, 4),
+                        border_radius=8,
+                    ),
+                ],
+                spacing=10,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+
+        amount_stage = ft.Container(
+            expand=True,
+            alignment=_center_align(),
+            content=ft.Column(
+                [
+                    ft.Text("ENTER AMOUNT", size=10, weight=ft.FontWeight.W_600, color=MUTED),
+                    ft.Row(
+                        [
+                            ft.Text("₹", size=34, weight=ft.FontWeight.BOLD, color=PRIMARY),
+                            amt_tf,
+                        ],
+                        spacing=4,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Container(width=280, content=note_tf),
+                    ft.Container(width=320, content=anomaly_banner),
+                ],
+                spacing=12,
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+
+        pay_cta = ft.Container(
+            content=cta_label,
+            bgcolor=PRIMARY,
+            height=52,
+            padding=_pad(16, 0, 16, 0),
+            border_radius=12,
+            on_click=on_pay_via_upi,
+            alignment=_center_align(),
+        )
+
+        return ft.Column(
+            [
+                ft.Row(
+                    [
+                        ft.IconButton(
+                            icon=ft.Icons.ARROW_BACK,
+                            icon_color=TEXT,
+                            icon_size=20,
+                            tooltip="Back to Scanner",
+                            on_click=on_back,
+                        ),
+                        ft.Text("Verify & Pay", size=17, weight=ft.FontWeight.BOLD, color=TEXT, expand=True),
+                        ft.Text("Step 2 of 2", size=11, color=MUTED),
+                    ],
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                merchant_card,
+                amount_stage,
+                pay_cta,
+            ],
+            spacing=12,
+            expand=True,
+        )
+
+    def render_step() -> None:
+        root_holder.content = _build_scan_step() if state["step"] == "SCAN" else _build_verify_step()
+        if page is not None:
+            page.update()
+
+    render_step()
+    return root_holder
 
 
 # ============================================================================
-# 3. MANDATORY VALUE-VALIDATING SELF-TEST FOOTER (Rule 4)
+# 3. MANDATORY VALUE-VALIDATING SELF-TEST FOOTER
 # ============================================================================
 if __name__ == "__main__":
     ensure_db_ready()
 
-    # 1. Verify signed QR URI builder preserves cryptographic params (mc, sign, orgid)
-    sample_qr = "upi://pay?pa=chaipoint@icici&pn=Chai%20Point&mc=5411&sign=MEYCIQC3x...&orgid=159981&mode=02"
+    sample_qr = TEST_QR_PRESETS[0][1]
+    parsed = parse_upi_uri(sample_qr)
+    assert parsed.get("pa") == "chaipoint@icici", f"parse_upi_uri failed: {parsed}"
+
     built_uri = build_signed_upi_uri(sample_qr, 250.0)
     assert "mc=5411" in built_uri and "sign=MEYCIQC3x..." in built_uri, "Signed QR params must be preserved!"
     assert "am=250.00" in built_uri and "cu=INR" in built_uri, "Amount and INR currency must be injected!"
 
-    # 2. Verify Flet control tree builds cleanly with page=None
     scanner_ctrl = build_scanner_view(None)
-    assert isinstance(scanner_ctrl, ft.Control), "build_scanner_view must return an ft.Control instance!"
+    assert isinstance(scanner_ctrl, ft.Control), "build_scanner_view must return an ft.Control!"
 
-    print(f"[PASS] Saurabh S1-03 Scanner View Verified! Signed URI={built_uri}")
+    print(f"[PASS] M1 Scanner & Verify View Verified! Signed URI={built_uri}")
