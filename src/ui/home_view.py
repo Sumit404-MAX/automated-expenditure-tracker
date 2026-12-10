@@ -180,7 +180,7 @@ def build_home_view(page: ft.Page, summary: dict = None) -> ft.Control:
             on_resolved=lambda _: render_home_content(get_dashboard_summary()),
         )
 
-    if page is not None and callable(listener_fn):
+    if page is not None and callable(listener_fn) and not getattr(page, "_exptracker_resume_hooked", False):
         listener_fn(page, on_resolved=lambda _: render_home_content(get_dashboard_summary()))
 
     def render_home_content(curr_summary: dict = None) -> None:
