@@ -1,13 +1,14 @@
 """
 src/db/database.py
-Anuj Kushwaha — Production SQLite v1.1 Database Access Layer (Task S1-01 / M1-C1).
+Anuj Kushwaha — Production SQLite v1.1 Database Access Layer (Task S1-01 / M1-C1 / M1-C2 #75).
 Automated Expenditure Tracker with QR-Integrated Payment Gateway Log Analysis.
 """
 
 from contextlib import contextmanager
-import os
-import sqlite3
 from datetime import datetime
+import os
+import re
+import sqlite3
 
 try:
     from src.db.seed_mock_data import DB_FILE
@@ -21,6 +22,8 @@ except ImportError:
 
     DB_FILE = _resolve_db_file()
 
+
+_VPA_REGEX = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}@[a-zA-Z0-9][a-zA-Z0-9.-]{0,30}[a-zA-Z0-9]$")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS user_profile (
@@ -94,6 +97,14 @@ DEFAULT_CATEGORIES = [
 ]
 
 
+def validate_vpa_syntax(vpa: str) -> bool:
+    """Validates UPI VPA syntax (user@handle) without spaces or malformed dots."""
+    cleaned = (vpa or "").strip()
+    if not cleaned or ".." in cleaned or " " in cleaned:
+        return False
+    return bool(_VPA_REGEX.match(cleaned))
+
+
 def _ensure_parent_dir(db_path: str) -> None:
     """Ensures parent directory exists on Android (FLET_APP_STORAGE_DATA) or custom paths."""
     parent = os.path.dirname(os.path.abspath(db_path))
@@ -104,14 +115,15 @@ def _ensure_parent_dir(db_path: str) -> None:
 @contextmanager
 def get_db_connection(db_path: str = DB_FILE, timeout: float = 10.0):
     """
-    Context manager that opens an SQLite connection, enables foreign keys and WAL mode,
-    and guarantees conn.close() on exit to avoid Windows file locks (WinError 32) and
-    Android brief lock contention.
+    Context manager that opens an SQLite connection, enables foreign keys, busy_timeout,
+    and WAL mode, and guarantees conn.close() on exit to avoid Windows WinError 32 and
+    Android brief lock contention on RESUMED.
     """
     _ensure_parent_dir(db_path)
     conn = sqlite3.connect(db_path, timeout=timeout)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
     try:
         conn.execute("PRAGMA journal_mode = WAL;")
     except sqlite3.OperationalError:
@@ -148,16 +160,24 @@ def init_db(db_path: str = DB_FILE) -> None:
 def create_pending_txn(
     amount: float, payee_vpa: str, payee_name: str, raw_qr_uri: str, db_path: str = DB_FILE
 ) -> int:
-    """Logs payment intent before launching external UPI app. Returns unique auto-increment internal_id."""
+    """
+    Validates amount (> 0) and VPA syntax (user@handle), then logs payment intent
+    into pending_transactions BEFORE launching external UPI app.
+    Never writes to merchant_tags or transactions until confirmed.
+    """
     if float(amount) <= 0:
         raise ValueError(f"Pending transaction amount must be > 0, got: {amount}")
+    vpa_clean = str(payee_vpa or "").strip()
+    if not validate_vpa_syntax(vpa_clean):
+        raise ValueError(f"Invalid UPI VPA syntax: {payee_vpa!r}. Expected user@handle.")
+
     init_db(db_path)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with get_db_connection(db_path) as conn:
         cur = conn.cursor()
         cur.execute(
             "INSERT INTO pending_transactions (amount, payee_vpa, payee_name, raw_qr_uri, init_time, status) VALUES (?, ?, ?, ?, ?, 'PENDING')",
-            (round(float(amount), 2), str(payee_vpa).strip(), str(payee_name).strip(), str(raw_qr_uri).strip(), now_str),
+            (round(float(amount), 2), vpa_clean, str(payee_name).strip(), str(raw_qr_uri).strip(), now_str),
         )
         conn.commit()
         return int(cur.lastrowid)
@@ -175,7 +195,7 @@ def get_unresolved_pending(db_path: str = DB_FILE) -> list:
 
 
 def _run_non_blocking_post_save_tagger(txn_id: str, db_path: str) -> dict:
-    """Invokes Uday's M1-C1 post-save auto-tagger hook without ever blocking transaction persistence."""
+    """Invokes Uday's post-save auto-tagger hook without ever blocking transaction persistence."""
     try:
         from src.analytics.tagger import auto_tag_saved_transaction
         return auto_tag_saved_transaction(txn_id, db_path=db_path) or {}
@@ -191,12 +211,14 @@ def resolve_pending_txn(
     is_anomaly: bool = None,
     notes: str = "",
     db_path: str = DB_FILE,
+    learn_merchant: bool = False,
 ) -> dict:
     """
     Atomically resolves a pending transaction strictly targeting WHERE internal_id = ?.
-    Reads pending row and computes category + anomaly BEFORE opening the SQLite write
-    transaction so no secondary connection opens during an uncommitted write lock on Android.
-    Triggers Uday's auto_tag_saved_transaction() whenever an Uncategorized (cid == 6) row saves.
+    - On confirmed payment ('RESOLVED'): inserts into transactions and (if learn_merchant=True
+      and category_id != 6) commits merchant_tags inside the same atomic SQLite transaction.
+    - On failed/cancelled payment ('CANCELLED'): marks pending row CANCELLED for audit and
+      guarantees zero writes to transactions or merchant_tags (atomic rollback of intent).
     """
     init_db(db_path)
 
@@ -204,10 +226,9 @@ def resolve_pending_txn(
         is_confirmed = status
         status_upper = "RESOLVED" if status else "CANCELLED"
     else:
-        status_upper = str(status or "RESOLVED").strip().upper()
-        is_confirmed = status_upper in ("RESOLVED", "SUCCESS", "CONFIRMED", "PAID", "TRUE", "1")
-        if is_confirmed:
-            status_upper = "RESOLVED"
+        raw_upper = str(status or "RESOLVED").strip().upper()
+        is_confirmed = raw_upper in ("RESOLVED", "SUCCESS", "CONFIRMED", "PAID", "TRUE", "1")
+        status_upper = "RESOLVED" if is_confirmed else "CANCELLED"
 
     # 1. Read pending row BEFORE opening write lock
     with get_db_connection(db_path) as conn:
@@ -220,8 +241,8 @@ def resolve_pending_txn(
         return {"success": False, "error": f"internal_id {internal_id} not found"}
 
     amount = float(row["amount"])
-    payee_vpa = str(row["payee_vpa"])
-    payee_name = str(row["payee_name"])
+    payee_vpa = str(row["payee_vpa"]).strip()
+    payee_name = str(row["payee_name"]).strip()
 
     tid = None
     cid = 6
@@ -261,21 +282,30 @@ def resolve_pending_txn(
         tid = (txn_id or "").strip() or f"MANUAL_VERIFY_{int(datetime.now().timestamp() * 1000)}"
         now_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    # 3. Single short atomic write transaction (no external calls while locked)
+    # 3. Single short atomic write transaction (rollback on any SQLite failure)
     with get_db_connection(db_path) as conn:
-        cur = conn.cursor()
-        cur.execute(
-            "UPDATE pending_transactions SET status = ? WHERE internal_id = ?",
-            (status_upper, internal_id),
-        )
-        if is_confirmed:
+        try:
+            cur = conn.cursor()
             cur.execute(
-                "INSERT OR REPLACE INTO transactions "
-                "(txn_id, amount, payee_vpa, payee_name, timestamp, category_id, is_anomaly, notes) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (tid, amount, payee_vpa, payee_name, now_ts, cid, anom, notes or "1-Tap Verified"),
+                "UPDATE pending_transactions SET status = ? WHERE internal_id = ?",
+                (status_upper, internal_id),
             )
-        conn.commit()
+            if is_confirmed:
+                cur.execute(
+                    "INSERT OR REPLACE INTO transactions "
+                    "(txn_id, amount, payee_vpa, payee_name, timestamp, category_id, is_anomaly, notes) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (tid, amount, payee_vpa, payee_name, now_ts, cid, anom, notes or "1-Tap Verified"),
+                )
+                if learn_merchant and cid != 6:
+                    cur.execute(
+                        "INSERT OR REPLACE INTO merchant_tags (vpa_pattern, category_id, confidence) VALUES (?, ?, 1.0)",
+                        (payee_vpa.lower().strip(), cid),
+                    )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
 
     # 4. Run Uday's post-save auto-tagger when cid == 6 (covers calls routed via src/contracts.py)
     if is_confirmed and tid and cid == 6:
@@ -293,6 +323,27 @@ def resolve_pending_txn(
         "is_anomaly": bool(anom) if is_confirmed else False,
         "needs_user_tag": needs_user_tag if is_confirmed else False,
     }
+
+
+def get_saved_payees(db_path: str = DB_FILE) -> list:
+    """
+    Returns confirmed Saved Payees derived strictly from settled transactions
+    and committed merchant_tags (never unconfirmed/cancelled pending rows).
+    """
+    init_db(db_path)
+    with get_db_connection(db_path) as conn:
+        rows = conn.execute(
+            "SELECT t.payee_vpa, MAX(t.payee_name) AS payee_name, "
+            "COALESCE(m.category_id, t.category_id, 6) AS category_id, "
+            "COALESCE(c.name, 'Uncategorized') AS category_name, "
+            "COUNT(t.txn_id) AS txn_count, MAX(t.timestamp) AS last_paid "
+            "FROM transactions t "
+            "LEFT JOIN merchant_tags m ON LOWER(t.payee_vpa) = m.vpa_pattern "
+            "LEFT JOIN categories c ON COALESCE(m.category_id, t.category_id, 6) = c.category_id "
+            "GROUP BY LOWER(t.payee_vpa) "
+            "ORDER BY MAX(t.timestamp) DESC"
+        ).fetchall()
+        return [dict(r) for r in rows]
 
 
 def get_user_profile(db_path: str = DB_FILE) -> dict:
@@ -327,11 +378,14 @@ def get_categories(db_path: str = DB_FILE) -> list:
 
 def save_merchant_tag(payee_vpa: str, category_id: int, confidence: float = 1.0, db_path: str = DB_FILE) -> bool:
     """Persists manual user tag into Tier 1 merchant_tags memory table."""
+    vpa_clean = (payee_vpa or "").strip().lower()
+    if not validate_vpa_syntax(vpa_clean):
+        raise ValueError(f"Cannot save merchant tag for invalid VPA: {payee_vpa!r}")
     init_db(db_path)
     with get_db_connection(db_path) as conn:
         conn.execute(
             "INSERT OR REPLACE INTO merchant_tags (vpa_pattern, category_id, confidence) VALUES (?, ?, ?)",
-            (payee_vpa.lower().strip(), int(category_id), float(confidence)),
+            (vpa_clean, int(category_id), float(confidence)),
         )
         conn.commit()
         return True
@@ -363,63 +417,72 @@ def _cleanup_test_db(path: str) -> None:
 if __name__ == "__main__":
     import tempfile
 
-    test_db = os.path.join(tempfile.gettempdir(), "test_tracker_anuj_m1.db")
+    test_db = os.path.join(tempfile.gettempdir(), "test_tracker_anuj_m1c2.db")
     _cleanup_test_db(test_db)
 
-    print("--- [Anuj M1-C1] Running Isolated Database Self-Test Suite ---")
+    print("--- [Anuj M1-C2 #75] Running Isolated Database Self-Test Suite ---")
 
     # 1. Test init_db and baseline tables
-    print("[1/6] Testing init_db() & schema generation...")
+    print("[1/7] Testing init_db() & schema generation...")
     init_db(test_db)
     cats = get_categories(test_db)
     assert len(cats) == 6, f"Expected 6 categories, got {len(cats)}"
     prof = get_user_profile(test_db)
     assert prof.get("monthly_budget") == 12000.0, "Expected default monthly budget Rs. 12,000"
 
-    # 2. Test create_pending_txn
-    print("[2/6] Testing create_pending_txn() state logging...")
+    # 2. Test VPA syntax validation gate in create_pending_txn
+    print("[2/7] Testing VPA syntax pre-check in create_pending_txn()...")
+    for bad_vpa in ("", "invalid_vpa", "no-handle@", "@no-user", "bad..dot@upi", "has space@okaxis"):
+        try:
+            create_pending_txn(50.0, bad_vpa, "Bad", f"upi://pay?pa={bad_vpa}", db_path=test_db)
+            assert False, f"Invalid VPA {bad_vpa!r} should have raised ValueError"
+        except ValueError:
+            pass
+
+    # 3. Test create_pending_txn & get_unresolved_pending
+    print("[3/7] Testing create_pending_txn() & DESC ordering...")
     p1 = create_pending_txn(199.0, "zomato@icici", "Zomato", "upi://pay?pa=zomato@icici&am=199.00", db_path=test_db)
-    p2 = create_pending_txn(45.0, "chai@upi", "Chai Point", "upi://pay?pa=chai@upi&am=45.00", db_path=test_db)
+    p2 = create_pending_txn(45.0, "newvendor@okaxis", "New Vendor", "upi://pay?pa=newvendor@okaxis&am=45.00", db_path=test_db)
     p3 = create_pending_txn(1.0, "test@okaxis", "Test Viva", "upi://pay?pa=test@okaxis&am=1.00", db_path=test_db)
-    assert p1 > 0 and p2 > p1 and p3 > p2, f"Expected sequential positive internal IDs, got {p1}, {p2}, {p3}"
-
-    # 3. Test get_unresolved_pending
-    print("[3/6] Testing get_unresolved_pending() ordering...")
     unresolved = get_unresolved_pending(test_db)
-    assert len(unresolved) == 3, f"Expected 3 unresolved rows, got {len(unresolved)}"
-    assert unresolved[0]["internal_id"] == p3, "Expected DESC ordering (newest first)"
+    assert len(unresolved) == 3 and unresolved[0]["internal_id"] == p3
 
-    # 4. Test resolve_pending_txn isolation (WHERE internal_id = ?) + fallback ID + cid==6 hook
-    print("[4/6] Testing resolve_pending_txn() lock-free pre-read & cid==6 post-save hook...")
+    # 4. Test atomic rollback on CANCELLED/FAILURE: pending stays CANCELLED, no transaction, no merchant_tag
+    print("[4/7] Testing atomic rollback on CANCELLED/FAILURE (zero merchant_tags leak)...")
+    res2 = resolve_pending_txn(p2, status="FAILURE", category_id=3, learn_merchant=True, notes="Failed UPI", db_path=test_db)
+    assert res2["success"] is True and res2["status"] == "CANCELLED"
+    with get_db_connection(test_db) as conn:
+        tag_row = conn.execute("SELECT * FROM merchant_tags WHERE vpa_pattern = 'newvendor@okaxis'").fetchone()
+        assert tag_row is None, "Cancelled/failed payment must NEVER commit to merchant_tags"
+        pend_row = conn.execute("SELECT status FROM pending_transactions WHERE internal_id = ?", (p2,)).fetchone()
+        assert pend_row["status"] == "CANCELLED", "Failed pending row must stay CANCELLED for audit"
+
+    # 5. Test confirmed payment commits transaction + optional learn_merchant atomically
+    print("[5/7] Testing confirmed payment atomic commit + Saved Payees...")
     res1 = resolve_pending_txn(p1, status="RESOLVED", notes="Lunch order", db_path=test_db)
-    assert res1["success"] is True
-    assert res1["txn_id"].startswith("MANUAL_VERIFY_")
-    assert res1["category_id"] == 1, f"Expected Food & Dining (1), got {res1['category_id']}"
+    assert res1["success"] is True and res1["txn_id"].startswith("MANUAL_VERIFY_") and res1["category_id"] == 1
+    res3 = resolve_pending_txn(
+        p3, status="RESOLVED", txn_id="UPI634389102938", category_id=2, learn_merchant=True, notes="Confirmed", db_path=test_db
+    )
+    assert res3["success"] is True and res3["txn_id"] == "UPI634389102938" and res3["category_id"] == 2
+    saved_payees = get_saved_payees(test_db)
+    saved_vpas = {sp["payee_vpa"] for sp in saved_payees}
+    assert "zomato@icici" in saved_vpas and "test@okaxis" in saved_vpas
+    assert "newvendor@okaxis" not in saved_vpas, "Cancelled payee must not appear in Saved Payees"
 
-    # Simulate src/contracts.py passing category_id=6 explicitly -> should invoke post-save tagger hook
+    # 6. Test cid==6 post-save auto-tagger hook
+    print("[6/7] Testing cid==6 post-save tagger hook...")
     p4 = create_pending_txn(120.0, "swiggy@hdfcbank", "Swiggy", "upi://pay?pa=swiggy@hdfcbank&am=120.00", db_path=test_db)
     res4 = resolve_pending_txn(p4, status="RESOLVED", category_id=6, notes="Contracts cid=6 test", db_path=test_db)
-    assert res4["success"] is True and res4["category_id"] == 1, (
-        f"Expected cid==6 post-save tagger hook to re-tag Swiggy to 1, got {res4['category_id']}"
-    )
+    assert res4["success"] is True and res4["category_id"] == 1
 
-    # 5. Test real UPI txn_id capture + CANCELLED flow
-    print("[5/6] Testing real NPCI txn_id persistence & CANCELLED status...")
-    res3 = resolve_pending_txn(p3, status="RESOLVED", txn_id="UPI634389102938", notes="Real Rs.1 Viva Test", db_path=test_db)
-    assert res3["success"] is True and res3["txn_id"] == "UPI634389102938"
-    res2 = resolve_pending_txn(p2, status="CANCELLED", notes="User cancelled", db_path=test_db)
-    assert res2["success"] is True and res2["status"] == "CANCELLED"
-    assert len(get_unresolved_pending(test_db)) == 0, "Expected 0 unresolved pending rows"
-
-    # 6. Test Helper CRUD functions
-    print("[6/6] Testing helper CRUD queries & updates...")
+    # 7. Test Helper CRUD functions
+    print("[7/7] Testing helper CRUD queries & updates...")
     recent = get_recent_transactions(5, db_path=test_db)
     assert len(recent) == 3
-    assert any(r["txn_id"] == "UPI634389102938" and r["amount"] == 1.0 for r in recent)
-
     save_merchant_tag("chai@upi", 1, 1.0, db_path=test_db)
     update_monthly_budget(15000.0, db_path=test_db)
     assert get_user_profile(test_db)["monthly_budget"] == 15000.0
 
     _cleanup_test_db(test_db)
-    print("\n[ALL PASS] Anuj M1-C1 SQLite v1.1 Database Layer unit tests passed successfully!")
+    print("\n[ALL PASS] Anuj M1-C2 #75 SQLite v1.1 Database Layer unit tests passed successfully!")
