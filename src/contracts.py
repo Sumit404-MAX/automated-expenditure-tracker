@@ -8,10 +8,13 @@ import csv
 import importlib
 import inspect
 import os
+import re
 import sqlite3
 import urllib.parse
 from datetime import datetime
 from src.db.seed_mock_data import DB_FILE, seed_mock_database
+
+_FALLBACK_VPA_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}@[a-zA-Z0-9][a-zA-Z0-9.-]{0,30}[a-zA-Z0-9]$")
 
 
 def _try_import(module_path: str, func_name: str):
@@ -48,6 +51,20 @@ def ensure_db_ready(db_path: str = DB_FILE) -> None:
 # ============================================================================
 # 1. UPI 2.0 SIGNED QR URI & INTENT LAUNCHER (Anuj - src/backend/upi_bridge.py)
 # ============================================================================
+def validate_upi_vpa(vpa: str) -> bool:
+    """Validates UPI VPA syntax (user@handle) before DB write or intent launch (M1-C2 #75)."""
+    live_fn = _try_import("src.backend.upi_bridge", "validate_upi_vpa") or _try_import("src.db.database", "validate_vpa_syntax")
+    if live_fn:
+        try:
+            return bool(live_fn(vpa))
+        except Exception:
+            pass
+    cleaned = (vpa or "").strip()
+    if not cleaned or ".." in cleaned or " " in cleaned:
+        return False
+    return bool(_FALLBACK_VPA_RE.match(cleaned))
+
+
 def parse_upi_uri(raw_uri: str) -> dict:
     live_fn = _try_import("src.backend.upi_bridge", "parse_upi_uri")
     if live_fn:
@@ -104,13 +121,32 @@ def initiate_upi_intent_flow(raw_qr_uri: str, amount: float, db_path: str = DB_F
     }
 
 
-def launch_upi_intent(intent_uri: str, page=None) -> bool:
+def launch_upi_intent(
+    intent_uri: str,
+    page=None,
+    preferred_app: str = None,
+    internal_id: int = None,
+    db_path: str = DB_FILE,
+    on_result=None,
+) -> bool:
     live_fn = _try_import("src.backend.upi_bridge", "launch_upi_intent")
     if live_fn:
+        sig_params = set(inspect.signature(live_fn).parameters.keys())
+        kwargs = {}
+        if "page" in sig_params:
+            kwargs["page"] = page
+        if "preferred_app" in sig_params and preferred_app is not None:
+            kwargs["preferred_app"] = preferred_app
+        if "internal_id" in sig_params and internal_id is not None:
+            kwargs["internal_id"] = internal_id
+        if "db_path" in sig_params:
+            kwargs["db_path"] = db_path
+        if "on_result" in sig_params and on_result is not None:
+            kwargs["on_result"] = on_result
         try:
-            return live_fn(intent_uri, page=page)
+            return bool(live_fn(intent_uri, **kwargs))
         except TypeError:
-            return live_fn(intent_uri)
+            return bool(live_fn(intent_uri))
 
     if page is not None and hasattr(page, "launch_url"):
         try:
@@ -119,6 +155,26 @@ def launch_upi_intent(intent_uri: str, page=None) -> bool:
         except Exception:
             pass
     return True
+
+
+def handle_upi_return_callback(
+    internal_id: int,
+    response_str: str = "",
+    db_path: str = DB_FILE,
+    category_id: int = None,
+    learn_merchant: bool = False,
+) -> dict:
+    """Delegates Android UPI startActivityForResult response parsing & auto-resolution (M1-C2 #75)."""
+    live_fn = _try_import("src.backend.upi_bridge", "handle_upi_return_callback")
+    if live_fn:
+        sig_params = set(inspect.signature(live_fn).parameters.keys())
+        kwargs = {"db_path": db_path}
+        if "category_id" in sig_params:
+            kwargs["category_id"] = category_id
+        if "learn_merchant" in sig_params:
+            kwargs["learn_merchant"] = learn_merchant
+        return live_fn(internal_id, response_str=response_str, **kwargs)
+    return {"success": True, "auto_resolved": False, "requires_1tap_fallback": True, "internal_id": internal_id, "status": "PENDING"}
 
 
 # ============================================================================
@@ -133,21 +189,40 @@ KEYWORD_MAP = [
 ]
 
 
-def categorize_transaction(payee_vpa: str, payee_name: str, db_path: str = DB_FILE) -> dict:
+def categorize_transaction(
+    payee_vpa: str,
+    payee_name: str,
+    db_path: str = DB_FILE,
+    override_category_id: int = None,
+) -> dict:
     live_fn = _try_import("src.analytics.tagger", "categorize_transaction")
     if live_fn:
-        return live_fn(payee_vpa, payee_name, db_path=db_path)
+        sig_params = set(inspect.signature(live_fn).parameters.keys())
+        if "override_category_id" in sig_params:
+            return live_fn(payee_vpa, payee_name, db_path=db_path, override_category_id=override_category_id)
+        if override_category_id is None:
+            return live_fn(payee_vpa, payee_name, db_path=db_path)
 
     ensure_db_ready(db_path)
+    if override_category_id is not None:
+        cid = int(override_category_id)
+        cname = "Uncategorized"
+        with sqlite3.connect(db_path) as conn:
+            crow = conn.execute("SELECT name FROM categories WHERE category_id = ?", (cid,)).fetchone()
+            if crow:
+                cname = str(crow[0])
+        return {"category_id": cid, "category_name": cname, "needs_user_tag": cid == 6, "confidence": 1.0, "tier": "User Override"}
+
     with sqlite3.connect(db_path) as conn:
         row = conn.execute(
             "SELECT m.category_id, c.name FROM merchant_tags m JOIN categories c ON m.category_id = c.category_id WHERE m.vpa_pattern = ?",
-            (payee_vpa.lower().strip(),),
+            ((payee_vpa or "").lower().strip(),),
         ).fetchone()
     if row:
         return {"category_id": row[0], "category_name": row[1], "needs_user_tag": False, "confidence": 1.0, "tier": "Tier 1 (SQLite Cache)"}
 
-    low = f"{payee_vpa} {payee_name}".lower()
+    vpa_local = (payee_vpa or "").lower().split("@", 1)[0]
+    low = f"{vpa_local} {payee_name or ''}".lower()
     for cid, cname, words in KEYWORD_MAP:
         if any(w in low for w in words):
             return {"category_id": cid, "category_name": cname, "needs_user_tag": False, "confidence": 0.85, "tier": "Tier 2 (Regex Heuristic)"}
@@ -155,7 +230,7 @@ def categorize_transaction(payee_vpa: str, payee_name: str, db_path: str = DB_FI
 
 
 def save_merchant_tag(payee_vpa: str, category_id: int, db_path: str = DB_FILE) -> bool:
-    live_fn = _try_import("src.db.database", "save_merchant_tag")
+    live_fn = _try_import("src.db.database", "save_merchant_tag") or _try_import("src.analytics.tagger", "save_merchant_tag")
     if live_fn:
         try:
             return bool(live_fn(payee_vpa, category_id, db_path=db_path))
@@ -164,8 +239,49 @@ def save_merchant_tag(payee_vpa: str, category_id: int, db_path: str = DB_FILE) 
 
     ensure_db_ready(db_path)
     with sqlite3.connect(db_path) as conn:
-        conn.execute("INSERT OR REPLACE INTO merchant_tags VALUES (?, ?, 1.0)", (payee_vpa.lower().strip(), category_id))
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("INSERT OR REPLACE INTO merchant_tags VALUES (?, ?, 1.0)", ((payee_vpa or "").lower().strip(), int(category_id)))
     return True
+
+
+def apply_category_override(
+    payee_vpa: str,
+    category_id: int,
+    txn_id: str = None,
+    learn_merchant: bool = True,
+    db_path: str = DB_FILE,
+) -> dict:
+    """Persists Verify & Pay category override into merchant_tags & optional transaction row (M1-C2 #77)."""
+    live_fn = _try_import("src.analytics.tagger", "apply_category_override")
+    if live_fn:
+        try:
+            return live_fn(payee_vpa, category_id, txn_id=txn_id, learn_merchant=learn_merchant, db_path=db_path)
+        except Exception:
+            pass
+
+    ensure_db_ready(db_path)
+    vpa_clean = (payee_vpa or "").lower().strip()
+    cid = int(category_id)
+    learned = False
+    txn_updated = False
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA foreign_keys = ON;")
+        crow = conn.execute("SELECT name FROM categories WHERE category_id = ?", (cid,)).fetchone()
+        cname = str(crow[0]) if crow else "Uncategorized"
+        if learn_merchant and vpa_clean and cid != 6:
+            conn.execute("INSERT OR REPLACE INTO merchant_tags VALUES (?, ?, 1.0)", (vpa_clean, cid))
+            learned = True
+        if txn_id:
+            cur = conn.execute("UPDATE transactions SET category_id = ? WHERE txn_id = ?", (cid, str(txn_id)))
+            txn_updated = cur.rowcount > 0
+    return {
+        "success": True,
+        "payee_vpa": vpa_clean,
+        "category_id": cid,
+        "category_name": cname,
+        "merchant_learned": learned,
+        "txn_updated": txn_updated,
+    }
 
 
 # ============================================================================
@@ -255,6 +371,7 @@ def resolve_pending_txn(
     is_anomaly: bool = None,
     notes: str = "",
     db_path: str = DB_FILE,
+    learn_merchant: bool = False,
 ) -> dict:
     ensure_db_ready(db_path)
 
@@ -290,17 +407,19 @@ def resolve_pending_txn(
     if live_fn:
         sig_params = list(inspect.signature(live_fn).parameters.keys())
         second_arg = is_confirmed if (len(sig_params) >= 2 and sig_params[1] == "confirmed") else status_str
-        return live_fn(
-            internal_id,
-            second_arg,
-            txn_id=txn_id,
-            category_id=cid_final,
-            is_anomaly=anom_final,
-            notes=notes,
-            db_path=db_path,
-        )
+        kwargs = {
+            "txn_id": txn_id,
+            "category_id": cid_final,
+            "is_anomaly": anom_final,
+            "notes": notes,
+            "db_path": db_path,
+        }
+        if "learn_merchant" in sig_params:
+            kwargs["learn_merchant"] = learn_merchant
+        return live_fn(internal_id, second_arg, **kwargs)
 
     with sqlite3.connect(db_path) as conn:
+        conn.execute("PRAGMA foreign_keys = ON;")
         row = conn.execute("SELECT amount, payee_vpa, payee_name FROM pending_transactions WHERE internal_id = ?", (internal_id,)).fetchone()
         if not row:
             return {"success": False, "error": f"internal_id {internal_id} not found"}
@@ -311,7 +430,35 @@ def resolve_pending_txn(
                 "INSERT OR REPLACE INTO transactions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (tid, row[0], row[1], row[2], datetime.now().strftime("%Y-%m-%d %H:%M:%S"), cid_final, int(anom_final), notes or "1-Tap Verified"),
             )
+            if learn_merchant and cid_final != 6:
+                conn.execute("INSERT OR REPLACE INTO merchant_tags VALUES (?, ?, 1.0)", (str(row[1]).lower().strip(), cid_final))
     return {"success": True, "internal_id": internal_id, "status": status_str}
+
+
+def get_saved_payees(db_path: str = DB_FILE, limit: int = 12) -> list:
+    """Returns confirmed Saved Payees strictly from settled transactions (M1-C2 #75/#76)."""
+    live_fn = _try_import("src.db.database", "get_saved_payees")
+    if live_fn:
+        try:
+            return list(live_fn(db_path=db_path))[:limit]
+        except TypeError:
+            return list(live_fn(db_path))[:limit]
+    ensure_db_ready(db_path)
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            "SELECT t.payee_vpa, MAX(t.payee_name), COALESCE(m.category_id, t.category_id, 6), "
+            "COALESCE(c.name, 'Uncategorized'), COUNT(t.txn_id), MAX(t.timestamp) "
+            "FROM transactions t "
+            "LEFT JOIN merchant_tags m ON LOWER(t.payee_vpa) = LOWER(m.vpa_pattern) "
+            "LEFT JOIN categories c ON COALESCE(m.category_id, t.category_id, 6) = c.category_id "
+            "WHERE t.payee_vpa != 'cash@manual' "
+            "GROUP BY LOWER(t.payee_vpa) ORDER BY MAX(t.timestamp) DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [
+        {"payee_vpa": r[0], "payee_name": r[1] or r[0], "category_id": int(r[2]), "category_name": r[3], "txn_count": int(r[4]), "last_paid": r[5]}
+        for r in rows
+    ]
 
 
 # ============================================================================
@@ -374,12 +521,15 @@ def get_dashboard_summary(db_path: str = DB_FILE) -> dict:
     health = calculate_health_score(budget, spent, day=eff_day, anomalies=anomalies)
     days_left = max(1, 30 - eff_day + 1)
     rem = max(0.0, budget - spent)
+    is_over = budget > 0 and spent > budget
 
     base = {
         "monthly_budget": budget,
         "spent_this_month": round(spent, 2),
         "total_spent": round(spent, 2),
         "remaining_budget": round(rem, 2),
+        "is_over_budget": is_over,
+        "over_budget_amount": round(max(0.0, spent - budget), 2),
         "daily_safe_spend": round(rem / days_left, 0),
         "ideal_spend": health["ideal_spend"],
         "transaction_count": count,
