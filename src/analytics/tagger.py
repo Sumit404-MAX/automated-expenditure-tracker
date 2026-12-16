@@ -36,7 +36,7 @@ COMPILED_REGEX_RULES = [
             r"waffle|pancake|pastry|\bcake\b|brownie|donut|cookie|biscuit|namkeen|bhujia|"
             r"\bchai\b|\btea\b|coffee|espresso|cappuccino|latte|lassi|chaas|buttermilk|juice|shake|milkshake|"
             r"smoothie|sharbat|nimbu|soda|mojito|mocktail|cold drink|soft drink|lemonade|sugarcane|ganne|"
-            r"snack|snacks|refreshment|canteen|cafeteria|mess|tiffin|dabba|rasoi|bhojanalaya|dhaba|restaurant|"
+            r"snack|snacks|refreshment|canteen|cafeteria|\bmess\b|tiffin|dabba|rasoi|bhojanalaya|dhaba|restaurant|"
             r"restro|bistro|cafe|bakery|bakers|confectionery|sweet|sweets|mithai|mishthan|food|foods|foodie|"
             r"kitchen|diner|dining|\beat\b|eatery|zaika|tadka|bawarchi|caterer|catering",
             re.IGNORECASE,
@@ -61,11 +61,11 @@ COMPILED_REGEX_RULES = [
         "Groceries",
         re.compile(
             r"blinkit|grofers|zepto|instamart|bigbasket|bbnow|bbdaily|dmart|d-mart|reliancesmart|reliance smart|"
-            r"reliance fresh|jiomart|jio mart|spencers|star bazaar|easyday|nature basket|24seven|safal|"
-            r"mother dairy|amul|country delight|milkbasket|freshtohome|licious|"
+            r"reliance fresh|jiomart|jio mart|spencers|star bazaar|easyday|nature basket|24seven|\bsafal\b|"
+            r"mother dairy|\bamul\b|country delight|milkbasket|freshtohome|licious|"
             r"kirana|kiryana|general store|provision|provisions|departmental|supermarket|supermart|hypermarket|"
             r"\bmart\b|grocery|groceries|rashan|ration|\batta\b|chakki|flour mill|\brice\b|\bdal\b|spices|masala|"
-            r"dry fruit|dryfruits|sabzi|subzi|vegetable|veggies|fruits|mandi|organic|dairy|\bmilk\b|paneer|"
+            r"dry fruit|dryfruits|sabzi|subzi|vegetable|veggies|fruits|\bmandi\b|organic|dairy|\bmilk\b|paneer|"
             r"\begg\b|eggs|poultry|meat|mutton|chicken shop|daily needs|home needs",
             re.IGNORECASE,
         ),
@@ -115,8 +115,8 @@ def _normalize_search_text(payee_vpa: str, payee_name: str) -> str:
     return re.sub(r"[._\-/]+", " ", raw).strip()
 
 
-def _resolve_category_name(category_id: int, db_path: str = DB_FILE) -> str:
-    """Resolves category name from SQLite categories table with safe static fallback."""
+def _resolve_valid_category_name(category_id: int, db_path: str = DB_FILE):
+    """Validates category_id against SQLite categories table (or CATEGORY_NAMES fallback); returns None if invalid."""
     cid = int(category_id)
     if db_path and os.path.exists(db_path):
         try:
@@ -125,11 +125,10 @@ def _resolve_category_name(category_id: int, db_path: str = DB_FILE) -> str:
                     "SELECT name FROM categories WHERE category_id = ?;",
                     (cid,),
                 ).fetchone()
-                if row and row[0]:
-                    return str(row[0])
+                return str(row[0]) if (row and row[0]) else None
         except Exception:
             pass
-    return CATEGORY_NAMES.get(cid, DEFAULT_CATEGORY_NAME)
+    return CATEGORY_NAMES.get(cid)
 
 
 def categorize_transaction(
@@ -141,17 +140,17 @@ def categorize_transaction(
     """3-Tier Categorization: User Override -> Tier 1 (SQLite merchant_tags) -> Tier 2 (Regex) -> Tier 3.
 
     PT-09 fix: Tier 1 matches full normalized VPA; Tier 2 strips '@handle' so PSP handles (@jio, @airtel)
-    never hijack personal P2P transfers.
+    never hijack personal P2P transfers. Invalid override_category_id values (e.g. 999) are safely ignored.
     """
     vpa_clean = urllib.parse.unquote_plus(str(payee_vpa or "")).strip().lower()
     name_clean = urllib.parse.unquote_plus(str(payee_name or "")).strip()
 
-    # Optional Verify & Pay interactive category override
+    # Optional Verify & Pay interactive category override (validated against live categories table)
     if override_category_id is not None:
         try:
             cid = int(override_category_id)
-            if cid in CATEGORY_NAMES or cid > 0:
-                cname = _resolve_category_name(cid, db_path=db_path)
+            cname = _resolve_valid_category_name(cid, db_path=db_path)
+            if cname is not None:
                 return {
                     "category_id": cid,
                     "category_name": cname,
@@ -306,8 +305,10 @@ def auto_tag_saved_transaction(
     force_retag: bool = False,
     override_category_id: int = None,
 ) -> dict:
-    """Lightweight post-save hook for a single M1 SQLite transaction row.
+    """Lightweight post-save hook for a single M1 SQLite transaction row (lock-free, no nested connections).
 
+    - Closes the initial read connection before calling apply_category_override() or categorize_transaction()
+      to prevent Android SQLite write-lock contention.
     - If override_category_id is passed from Verify & Pay, applies it AND learns the merchant VPA.
     - Otherwise preserves any existing non-default category unless force_retag=True.
     - Never raises exceptions into the payment loop.
@@ -326,8 +327,8 @@ def auto_tag_saved_transaction(
         return fallback
 
     try:
+        # 1. Short read-only lookup; connection is closed immediately on exit
         with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
-            conn.execute("PRAGMA foreign_keys = ON;")
             row = conn.execute(
                 "SELECT t.payee_vpa, t.payee_name, t.category_id, c.name "
                 "FROM transactions t "
@@ -336,63 +337,66 @@ def auto_tag_saved_transaction(
                 (txn_id,),
             ).fetchone()
 
-            if not row:
-                return fallback
+        if not row:
+            return fallback
 
-            payee_vpa, payee_name, current_cid, current_cname = row
+        payee_vpa, payee_name, current_cid, current_cname = row
 
-            # Interactive Verify & Pay override path: update txn + save to merchant_tags
-            if override_category_id is not None:
-                ov = apply_category_override(
-                    payee_vpa=payee_vpa,
-                    category_id=int(override_category_id),
-                    txn_id=txn_id,
-                    learn_merchant=True,
-                    db_path=db_path,
-                )
-                if ov["success"]:
-                    return {
-                        "txn_id": str(txn_id),
-                        "updated": ov["txn_updated"],
-                        "category_id": ov["category_id"],
-                        "category_name": ov["category_name"],
-                        "needs_user_tag": ov["category_id"] == DEFAULT_CATEGORY_ID,
-                        "confidence": 1.0,
-                        "tier": ov["tier"],
-                    }
-
-            # Preserve already-tagged rows (including user-picked categories) unless force_retag is True
-            if not force_retag and current_cid is not None and int(current_cid) != DEFAULT_CATEGORY_ID:
+        # 2. Interactive Verify & Pay override path (read connection is already closed)
+        if override_category_id is not None:
+            ov = apply_category_override(
+                payee_vpa=payee_vpa,
+                category_id=int(override_category_id),
+                txn_id=txn_id,
+                learn_merchant=True,
+                db_path=db_path,
+            )
+            if ov["success"]:
                 return {
                     "txn_id": str(txn_id),
-                    "updated": False,
-                    "category_id": int(current_cid),
-                    "category_name": str(current_cname or DEFAULT_CATEGORY_NAME),
-                    "needs_user_tag": False,
+                    "updated": ov["txn_updated"],
+                    "category_id": ov["category_id"],
+                    "category_name": ov["category_name"],
+                    "needs_user_tag": ov["category_id"] == DEFAULT_CATEGORY_ID,
                     "confidence": 1.0,
-                    "tier": "Existing Tag Preserved",
+                    "tier": ov["tier"],
                 }
 
-            tag = categorize_transaction(payee_vpa, payee_name, db_path=db_path)
-            new_cid = int(tag["category_id"])
-            updated = current_cid is None or int(current_cid) != new_cid
+        # 3. Preserve already-tagged rows (including user-picked categories) unless force_retag is True
+        if not force_retag and current_cid is not None and int(current_cid) != DEFAULT_CATEGORY_ID:
+            return {
+                "txn_id": str(txn_id),
+                "updated": False,
+                "category_id": int(current_cid),
+                "category_name": str(current_cname or DEFAULT_CATEGORY_NAME),
+                "needs_user_tag": False,
+                "confidence": 1.0,
+                "tier": "Existing Tag Preserved",
+            }
 
-            if updated:
+        # 4. Run 3-tier categorization outside any write lock, then commit a single short UPDATE
+        tag = categorize_transaction(payee_vpa, payee_name, db_path=db_path)
+        new_cid = int(tag["category_id"])
+        updated = current_cid is None or int(current_cid) != new_cid
+
+        if updated:
+            with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+                conn.execute("PRAGMA foreign_keys = ON;")
                 conn.execute(
                     "UPDATE transactions SET category_id = ? WHERE txn_id = ?;",
                     (new_cid, txn_id),
                 )
                 conn.commit()
 
-            return {
-                "txn_id": str(txn_id),
-                "updated": updated,
-                "category_id": new_cid,
-                "category_name": tag["category_name"],
-                "needs_user_tag": tag["needs_user_tag"],
-                "confidence": tag["confidence"],
-                "tier": tag["tier"],
-            }
+        return {
+            "txn_id": str(txn_id),
+            "updated": updated,
+            "category_id": new_cid,
+            "category_name": tag["category_name"],
+            "needs_user_tag": tag["needs_user_tag"],
+            "confidence": tag["confidence"],
+            "tier": tag["tier"],
+        }
     except Exception:
         return fallback
 
@@ -405,7 +409,6 @@ def auto_tag_uncategorized_transactions(db_path: str = DB_FILE, limit: int = 50)
 
     try:
         with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
-            conn.execute("PRAGMA foreign_keys = ON;")
             rows = conn.execute(
                 "SELECT txn_id, payee_vpa, payee_name, category_id "
                 "FROM transactions "
@@ -414,20 +417,22 @@ def auto_tag_uncategorized_transactions(db_path: str = DB_FILE, limit: int = 50)
                 (DEFAULT_CATEGORY_ID, max(1, int(limit))),
             ).fetchall()
 
-            summary["scanned"] = len(rows)
-            updates = []
-            for tid, vpa, name, cur_cid in rows:
-                tag = categorize_transaction(vpa, name, db_path=db_path)
-                new_cid = int(tag["category_id"])
-                if cur_cid is None or new_cid != int(cur_cid):
-                    updates.append((new_cid, tid))
-                if new_cid != DEFAULT_CATEGORY_ID:
-                    summary["tagged"] += 1
-                else:
-                    summary["still_uncategorized"] += 1
-                summary["results"].append({"txn_id": tid, **tag})
+        summary["scanned"] = len(rows)
+        updates = []
+        for tid, vpa, name, cur_cid in rows:
+            tag = categorize_transaction(vpa, name, db_path=db_path)
+            new_cid = int(tag["category_id"])
+            if cur_cid is None or new_cid != int(cur_cid):
+                updates.append((new_cid, tid))
+            if new_cid != DEFAULT_CATEGORY_ID:
+                summary["tagged"] += 1
+            else:
+                summary["still_uncategorized"] += 1
+            summary["results"].append({"txn_id": tid, **tag})
 
-            if updates:
+        if updates:
+            with closing(sqlite3.connect(db_path, timeout=5.0)) as conn:
+                conn.execute("PRAGMA foreign_keys = ON;")
                 conn.executemany(
                     "UPDATE transactions SET category_id = ? WHERE txn_id = ?;",
                     updates,
@@ -459,10 +464,20 @@ if __name__ == "__main__":
             ("bhola.sharma@okaxis", "Bhola Sharma"),
             ("kuber.singh@okicici", "Kuber Singh"),
             ("chaitanya.sharma@okaxis", "Chaitanya Sharma"),
+            ("amulya.verma@okaxis", "Amulya Verma"),
+            ("safalta.sharma@okicici", "Safalta Sharma"),
+            ("mandira.roy@ybl", "Mandira Roy"),
+            ("messi.fan@okaxis", "Messi Fan"),
         ]
         for vpa, pname in pt09_personal_vpas:
             res = categorize_transaction(vpa, pname, db_path=test_db)
             assert res["category_id"] == 6 and res["needs_user_tag"] is True, f"PT-09 false positive for {vpa}: {res}"
+
+        # PR #79 review check: invalid override_category_id (e.g. 999, -1) MUST be ignored
+        r_invalid_ov1 = categorize_transaction("zomato@icici", "Zomato", db_path=test_db, override_category_id=999)
+        assert r_invalid_ov1["category_id"] == 1 and "Tier 1" in r_invalid_ov1["tier"], r_invalid_ov1
+        r_invalid_ov2 = categorize_transaction("sum-404@jio", "Sumit Kushwaha", db_path=test_db, override_category_id=999)
+        assert r_invalid_ov2["category_id"] == 6 and r_invalid_ov2["needs_user_tag"] is True and "Tier 3" in r_invalid_ov2["tier"], r_invalid_ov2
 
         # None / empty input guard
         r_empty = categorize_transaction(None, None, db_path=test_db)
@@ -526,6 +541,6 @@ if __name__ == "__main__":
             assert res["category_id"] == expected_cid, f"Mismatch for {m_name}: {res}"
 
     print(
-        "[PASS] Uday M1-C2 #77 PT-09 Handle Guard, Category Override Learning & 20-Merchant Suite Verified:",
+        "[PASS] Uday M1-C2 #77 PR #79 Review Fixes (Lock-Free Hook, Override Validation, Word Boundaries) Verified:",
         {"override_learned": ov_res["tier"], "repeat_tier": repeat_res["tier"]},
     )
