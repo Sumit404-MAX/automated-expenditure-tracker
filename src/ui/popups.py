@@ -6,9 +6,13 @@ Locked Moodboard Palette:
 - Primary #7decba | Secondary #143d88 | Accent #3521de
 """
 
+import inspect
+import sqlite3
 import sys
 import flet as ft
+from src.db.seed_mock_data import DB_FILE
 from src.contracts import (
+    _try_import,
     categorize_transaction,
     create_pending_txn,
     detect_spending_anomaly,
@@ -152,6 +156,33 @@ def _refresh_main_shell(page: ft.Page) -> None:
         pass
 
 
+def _apply_vpa_category_and_backfill(payee_vpa: str, category_id: int, db_path: str = DB_FILE) -> None:
+    """Persists VPA tag and updates existing Uncategorized (category_id = 6) transactions for that VPA."""
+    vpa_clean = (payee_vpa or "").lower().strip()
+    cid_int = int(category_id)
+    if not vpa_clean:
+        return
+
+    override_fn = _try_import("src.analytics.tagger", "apply_category_override")
+    if callable(override_fn):
+        try:
+            params = list(inspect.signature(override_fn).parameters.keys())
+            if "db_path" in params:
+                override_fn(vpa_clean, cid_int, db_path=db_path)
+            else:
+                override_fn(vpa_clean, cid_int)
+        except Exception:
+            pass
+
+    save_merchant_tag(vpa_clean, cid_int, db_path=db_path)
+    ensure_db_ready(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "UPDATE transactions SET category_id = ? WHERE LOWER(payee_vpa) = ? AND category_id = 6",
+            (cid_int, vpa_clean),
+        )
+
+
 def show_resume_verification_popup(page: ft.Page = None, pending_txn: dict = None, on_resolved=None) -> ft.AlertDialog | None:
     ensure_db_ready()
 
@@ -231,8 +262,19 @@ def show_resume_verification_popup(page: ft.Page = None, pending_txn: dict = Non
     def _handle_resolution(status_str: str) -> None:
         chosen_cid = selected_cat[0]
         chosen_cname = next((n for i, n in CATEGORY_CHIPS if i == chosen_cid), "Uncategorized")
+
+        # Recompute anomaly using the final chosen category before persisting
+        latest_anom = detect_spending_anomaly(chosen_cid, amount)
+        final_is_anom = bool(latest_anom.get("is_anomaly", False))
+
+        # Clear transient category override regardless of confirm vs cancel
+        if page is not None and hasattr(page, "_pending_category_override"):
+            setattr(page, "_pending_category_override", None)
+
+        # Persist merchant tag strictly on confirmed payment
         if status_str == "RESOLVED" and chosen_cid != 6:
             save_merchant_tag(payee_vpa, chosen_cid)
+
         user_note = (notes_tf.value or "").strip() or (
             "1-Tap Resume Confirmed" if status_str == "RESOLVED" else "Cancelled on Return"
         )
@@ -240,7 +282,7 @@ def show_resume_verification_popup(page: ft.Page = None, pending_txn: dict = Non
             internal_id=internal_id,
             status=status_str,
             category_id=chosen_cid,
-            is_anomaly=is_anom,
+            is_anomaly=final_is_anom,
             notes=user_note,
         )
         _clear_active_guard()
@@ -389,11 +431,12 @@ def show_first_time_tag_dialog(page: ft.Page, payee_vpa: str, payee_name: str, o
     dd.on_change = _on_dd_change
 
     def _save_tag(e):
-        save_merchant_tag(payee_vpa, selected_cat[0])
+        _apply_vpa_category_and_backfill(payee_vpa, selected_cat[0])
         _close_dialog(page, dlg)
         _notify(page, f"Saved default category for {payee_name}.", CARD)
         if callable(on_saved):
             on_saved(selected_cat[0])
+        _refresh_main_shell(page)
 
     dlg = ft.AlertDialog(
         bgcolor=CARD,

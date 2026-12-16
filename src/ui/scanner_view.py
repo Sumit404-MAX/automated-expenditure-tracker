@@ -23,7 +23,6 @@ from src.contracts import (
     initiate_upi_intent_flow,
     launch_upi_intent,
     parse_upi_uri,
-    save_merchant_tag,
 )
 
 # ============================================================================
@@ -135,15 +134,26 @@ def _switch_main_tab(page: ft.Page, tab_index: int) -> None:
         pass
 
 
-def _primary_btn(label: str, on_click, height: float = 46, expand: bool = True) -> ft.Container:
-    return ft.Container(
-        content=ft.Text(
+def _primary_btn(label: str, on_click, icon=None, height: float = 46, expand: bool = True) -> ft.Container:
+    row_items = []
+    if icon is not None:
+        row_items.append(ft.Icon(icon, size=16, color=BG))
+    row_items.append(
+        ft.Text(
             label,
             size=13,
             weight=ft.FontWeight.BOLD,
             color=BG,
             text_align=ft.TextAlign.CENTER,
             no_wrap=True,
+        )
+    )
+    return ft.Container(
+        content=ft.Row(
+            row_items,
+            spacing=6,
+            alignment=ft.MainAxisAlignment.CENTER,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
         bgcolor=PRIMARY,
         height=height,
@@ -192,17 +202,6 @@ def _fetch_saved_payees(db_path: str = DB_FILE, limit: int = 8) -> list:
             (limit,),
         ).fetchall()
     return [{"vpa": r[0], "name": r[1] or r[0]} for r in rows]
-
-
-def _persist_category_override(vpa: str, category_id: int) -> None:
-    override_fn = _try_import("src.analytics.tagger", "apply_category_override")
-    if callable(override_fn):
-        try:
-            override_fn(vpa, category_id)
-            return
-        except Exception:
-            pass
-    save_merchant_tag(vpa, category_id)
 
 
 # ============================================================================
@@ -283,7 +282,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         file_path = getattr(files[0], "path", None)
         file_name = getattr(files[0], "name", "QR Image")
         if not file_path:
-            _notify(page, f"Selected {file_name}, lekin file path access nahi mila.", DANGER)
+            _notify(page, f"Selected '{file_name}', but local file path was unavailable.", DANGER)
             return
 
         decoded_uri = _decode_qr_from_image(file_path)
@@ -292,33 +291,89 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         else:
             _notify(
                 page,
-                f"Selected '{file_name}'. QR auto-decode ke liye backend decoder hook missing hai.",
+                f"Selected '{file_name}', but no QR code could be decoded from the image.",
                 WARN,
             )
 
-    # Flet 0.80+ / 1.0+ version-safe FilePicker initialization
+    # Cache single FilePicker instance on page to prevent duplicate services/overlay entries
+    gallery_picker = getattr(page, "_exptracker_gallery_picker", None) if page is not None else None
+    if gallery_picker is None:
+        try:
+            gallery_picker = ft.FilePicker(on_result=_on_gallery_file_picked)
+        except TypeError:
+            gallery_picker = ft.FilePicker()
+
+        if page is not None:
+            setattr(page, "_exptracker_gallery_picker", gallery_picker)
+            if hasattr(page, "services"):
+                try:
+                    if gallery_picker not in page.services:
+                        page.services.append(gallery_picker)
+                except Exception:
+                    if gallery_picker not in page.overlay:
+                        page.overlay.append(gallery_picker)
+            elif gallery_picker not in page.overlay:
+                page.overlay.append(gallery_picker)
+    else:
+        try:
+            gallery_picker.on_result = _on_gallery_file_picked
+        except Exception:
+            pass
+
+    # Hoist Android Camera creation & initialization out of _build_scan_step()
+    # so Flash / Sheet toggles never re-instantiate or re-initialize the camera
+    camera_control = None
+    fc_mod = None
+    cam_state = {"init_started": False, "capturing": False}
     try:
-        gallery_picker = ft.FilePicker(on_result=_on_gallery_file_picked)
-    except TypeError:
-        gallery_picker = ft.FilePicker()
+        import flet_camera as fc
 
-    if page is not None:
-        if hasattr(page, "services"):
-            try:
-                page.services.append(gallery_picker)
-            except Exception:
-                if gallery_picker not in page.overlay:
-                    page.overlay.append(gallery_picker)
-        elif gallery_picker not in page.overlay:
-            page.overlay.append(gallery_picker)
+        fc_mod = fc
+        camera_control = fc.Camera(expand=True)
+    except Exception:
+        camera_control = None
 
-    # Check if Home's Saved Payees dialog prefilled a payee
-    if page is not None and getattr(page, "_prefill_scanner_vpa", None):
-        pre_vpa = getattr(page, "_prefill_scanner_vpa")
-        pre_name = getattr(page, "_prefill_scanner_name", None)
-        setattr(page, "_prefill_scanner_vpa", None)
-        setattr(page, "_prefill_scanner_name", None)
-        _enter_verify_from_qr(pre_vpa, preset_name=pre_name)
+    async def _init_android_camera():
+        if camera_control is None or fc_mod is None or page is None or cam_state["init_started"]:
+            return
+        cam_state["init_started"] = True
+        try:
+            cams = await camera_control.get_available_cameras()
+            if cams:
+                await camera_control.initialize(
+                    description=cams[0],
+                    resolution_preset=getattr(fc_mod.ResolutionPreset, "HIGH", None),
+                )
+                page.update()
+        except Exception:
+            cam_state["init_started"] = False
+
+    if camera_control is not None and page is not None and hasattr(page, "run_task"):
+        try:
+            page.run_task(_init_android_camera)
+        except Exception:
+            pass
+
+    async def _capture_and_decode_camera(e=None):
+        if camera_control is None or cam_state["capturing"]:
+            return
+        cam_state["capturing"] = True
+        try:
+            pic = await camera_control.take_picture()
+            pic_path = getattr(pic, "path", pic) if pic is not None else ""
+            decoded_uri = _decode_qr_from_image(str(pic_path)) if pic_path else ""
+            if decoded_uri:
+                _enter_verify_from_qr(decoded_uri)
+            else:
+                _notify(
+                    page,
+                    "No UPI QR detected in camera capture. Align QR inside frame and try again.",
+                    WARN,
+                )
+        except Exception as exc:
+            _notify(page, f"Camera capture error: {exc}", DANGER)
+        finally:
+            cam_state["capturing"] = False
 
     # ------------------------------------------------------------------------
     # STEP 1: LIVE CAMERA QR VIEWFINDER + EXPANDABLE SAVED PAYEES SHEET
@@ -334,37 +389,6 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             border_color=BORDER,
             focused_border_color=ACCENT,
         )
-
-        # Native Android Camera Bridge (flet-camera) with safe Desktop fallback
-        camera_control = None
-        fc_mod = None
-        try:
-            import flet_camera as fc
-
-            fc_mod = fc
-            camera_control = fc.Camera(expand=True)
-        except Exception:
-            camera_control = None
-
-        async def _init_android_camera():
-            if camera_control is None or fc_mod is None or page is None:
-                return
-            try:
-                cams = await camera_control.get_available_cameras()
-                if cams:
-                    await camera_control.initialize(
-                        description=cams[0],
-                        resolution_preset=getattr(fc_mod.ResolutionPreset, "HIGH", None),
-                    )
-                    page.update()
-            except Exception:
-                pass
-
-        if camera_control is not None and page is not None and hasattr(page, "run_task"):
-            try:
-                page.run_task(_init_android_camera)
-            except Exception:
-                pass
 
         viewfinder_inner = (
             camera_control
@@ -405,6 +429,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             border=_border(BORDER, 1.0),
             border_radius=16,
             padding=_pad(12, 12, 12, 12),
+            on_click=_capture_and_decode_camera if camera_control is not None else None,
             content=viewfinder_inner,
         )
 
@@ -452,6 +477,19 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             spacing=8,
         )
 
+        card_items = [viewfinder_frame]
+        if camera_control is not None:
+            card_items.append(
+                _primary_btn(
+                    "Capture & Scan QR",
+                    _capture_and_decode_camera,
+                    icon=ft.Icons.CAMERA_ALT_OUTLINED,
+                    height=40,
+                    expand=False,
+                )
+            )
+        card_items.append(floating_controls)
+
         viewfinder_card = ft.Container(
             expand=not state["sheet_expanded"],
             bgcolor=CARD,
@@ -460,11 +498,8 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             alignment=_center_align(),
             padding=_pad(14, 14, 14, 14),
             content=ft.Column(
-                [
-                    viewfinder_frame,
-                    floating_controls,
-                ],
-                spacing=12,
+                card_items,
+                spacing=10,
                 alignment=ft.MainAxisAlignment.CENTER,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             ),
@@ -628,8 +663,8 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                 page.update()
 
         def _select_category(new_cid: int, new_cname: str):
+            # Keep category choice in memory + page override until payment is confirmed
             state["selected_cat_id"] = new_cid
-            _persist_category_override(vpa, new_cid)
             if page is not None:
                 setattr(page, "_pending_category_override", (vpa.lower(), new_cid, new_cname))
             _notify(page, f"Category set to {new_cname}", CARD)
@@ -669,6 +704,8 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         anomaly_banner.border_radius = 10
 
         def on_back(e):
+            if page is not None and hasattr(page, "_pending_category_override"):
+                setattr(page, "_pending_category_override", None)
             state["step"] = "SCAN"
             render_step()
 
@@ -677,6 +714,8 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             if amt_val <= 0:
                 _notify(page, "Enter a valid amount greater than ₹0.", DANGER)
                 return
+            if page is not None:
+                setattr(page, "_pending_category_override", (vpa.lower(), state["selected_cat_id"], cat_name))
             try:
                 flow = initiate_upi_intent_flow(state["raw_qr"], amt_val)
                 launch_upi_intent(flow["intent_uri"], page=page)
@@ -841,7 +880,16 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         if page is not None:
             page.update()
 
-    render_step()
+    # Handle prefilled VPA from Home Saved Payees after render_step is bound
+    if page is not None and getattr(page, "_prefill_scanner_vpa", None):
+        pre_vpa = getattr(page, "_prefill_scanner_vpa")
+        pre_name = getattr(page, "_prefill_scanner_name", None)
+        setattr(page, "_prefill_scanner_vpa", None)
+        setattr(page, "_prefill_scanner_name", None)
+        _enter_verify_from_qr(pre_vpa, preset_name=pre_name)
+    else:
+        render_step()
+
     return root_holder
 
 
