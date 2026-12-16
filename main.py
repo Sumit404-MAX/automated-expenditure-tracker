@@ -21,7 +21,27 @@ from src.contracts import (
     get_detailed_module_registry,
     get_unresolved_pending,
     resolve_pending_txn,
+    validate_upi_vpa,
 )
+
+DEV_TEST_QR_PRESETS = [
+    (
+        "Chai Point (Signed UPI 2.0)",
+        "upi://pay?pa=chaipoint@icici&pn=Chai%20Point&mc=5411&tid=TXN102938&tr=TR998877&sign=MEYCIQC3x...&orgid=159981&mode=02",
+    ),
+    (
+        "Delhi Metro DMRC",
+        "upi://pay?pa=dmrc.metro@axis&pn=Delhi%20Metro%20DMRC&mc=4111&orgid=159002&mode=02",
+    ),
+    (
+        "Zomato (Food)",
+        "upi://pay?pa=zomato@icici&pn=Zomato&mc=5812&sign=ZOMATO_SIG&orgid=4001&mode=02",
+    ),
+    (
+        "Gupta Kirana (First-Time VPA)",
+        "upi://pay?pa=guptakirana@sbi&pn=Gupta%20Store&mc=5411&mode=02",
+    ),
+]
 
 # ============================================================================
 # 1. FLET MULTI-VERSION BULLETPROOF UI HELPERS (Flet 0.24, 0.80 & 1.0.4)
@@ -108,7 +128,8 @@ def run_cli_integration_audit() -> int:
 
     ensure_db_ready()
     summary = get_dashboard_summary()
-    print(f"[PASS] 2. SQLite v1.1 Ready: {summary['transaction_count']} txns | Budget Rs.{summary['monthly_budget']:.0f} | Health {summary['health_score']}/100")
+    assert validate_upi_vpa("merchant@okaxis") and not validate_upi_vpa("bad vpa"), "validate_upi_vpa contract failed"
+    print(f"[PASS] 2. SQLite v1.1 Ready: {summary['transaction_count']} txns | Budget Rs.{summary['monthly_budget']:.0f} | Health {summary['health_score']}/100 ({summary['health_status']})")
 
     print("\n[INFO] 3. Team Module 3-State Auto-Discovery Registry:")
     reg = get_detailed_module_registry()
@@ -134,25 +155,44 @@ def launch_flet_app(page: ft.Page):
     except Exception:
         pass
 
-    page.bgcolor = "#0B0F19"
+    page.bgcolor = "#010a07"
     page.theme_mode = ft.ThemeMode.DARK
     page.padding = 0
 
     ensure_db_ready()
     active_tab = [0]
+    tab_history = [0]
     selected_upi_app = ["GPay"]
     from src.db.seed_mock_data import DB_FILE as ACTIVE_DB_FILE
     body_container = ft.Container(expand=True)
     dev_drawer_body = ft.Column(spacing=10, scroll=ft.ScrollMode.AUTO)
 
-    def notify(msg: str, color: str = "#10B981"):
-        page.overlay.append(ft.SnackBar(content=ft.Text(msg, color="#FFFFFF", size=12), bgcolor=color, open=True))
+    def notify(msg: str, color: str = "#0D1915"):
+        page.overlay.append(ft.SnackBar(content=ft.Text(msg, color="#e1fbf0", size=12), bgcolor=color, open=True))
         page.update()
 
-    def switch_tab(idx: int):
+    def switch_tab(idx: int, record_history: bool = True):
+        if record_history and active_tab[0] != idx:
+            if not tab_history or tab_history[-1] != active_tab[0]:
+                tab_history.append(active_tab[0])
+            if len(tab_history) > 10:
+                del tab_history[:-10]
         active_tab[0] = idx
         nav.selected_index = idx
         render_active_tab()
+
+    def handle_android_back(e=None) -> bool:
+        if tab_history:
+            prev_idx = tab_history.pop()
+            if prev_idx != active_tab[0]:
+                switch_tab(prev_idx, record_history=False)
+                return True
+        if active_tab[0] != 0:
+            switch_tab(0, record_history=False)
+            return True
+        return False
+
+    setattr(page, "_exptracker_go_back", handle_android_back)
 
     # --- OPTION 2: FILE-BY-FILE MODULE INSPECTOR POPUP ---
     def open_member_inspector_popup(member_key: str):
@@ -249,19 +289,66 @@ def launch_flet_app(page: ft.Page):
                     on_click=lambda e, k=key: open_member_inspector_popup(k),
                 )
             )
+        # --- Hidden QA / Viva Test QR Presets (moved from consumer Scanner UI in M1-C2 #78) ---
+        presets = _try_import("src.ui.scanner_view", "TEST_QR_PRESETS") or DEV_TEST_QR_PRESETS
+        preset_btns = []
+        for label, qr_uri in presets:
+            async def _launch_preset(ev, uri=qr_uri, lbl=label):
+                setattr(page, "_prefill_scanner_vpa", uri)
+                setattr(page, "_prefill_scanner_name", lbl.split(" (")[0])
+                await close_dev_drawer()
+                switch_tab(1)
+
+            preset_btns.append(
+                safe_outlined_btn(f"QR: {label}", _launch_preset, border_color="#1E332B", text_color="#7decba")
+            )
+
         controls.append(
             ft.Container(
-                content=safe_outlined_btn("Refresh Active View", lambda e: (render_active_tab(), notify("View refreshed")), border_color="#334155"),
-                margin=pad(l=14, r=14, t=10, b=14),
+                content=ft.Column(
+                    [
+                        ft.Text("QA / VIVA TEST QR PRESETS", size=10, weight=ft.FontWeight.BOLD, color="#7FA396"),
+                        *preset_btns,
+                    ],
+                    spacing=6,
+                ),
+                margin=pad(l=14, r=14, t=6, b=4),
+                padding=pad(all_val=10),
+                bgcolor="#0D1915",
+                border=make_border("#1E332B", 1.0),
+                border_radius=8,
+            )
+        )
+
+        controls.append(
+            ft.Container(
+                content=safe_outlined_btn("Refresh Active View", lambda e: (render_active_tab(), notify("View refreshed")), border_color="#1E332B"),
+                margin=pad(l=14, r=14, t=6, b=14),
             )
         )
         return controls
 
     dev_drawer = ft.NavigationDrawer(
-        bgcolor="#0F172A",
+        bgcolor="#0D1915",
         controls=[dev_drawer_body],
     )
     page.end_drawer = dev_drawer
+
+    async def close_dev_drawer(e=None):
+        if hasattr(page, "close_end_drawer"):
+            try:
+                await page.close_end_drawer()
+                return
+            except Exception:
+                pass
+        if hasattr(page, "close"):
+            try:
+                page.close(dev_drawer)
+                return
+            except Exception:
+                pass
+        dev_drawer.open = False
+        page.update()
 
     async def open_dev_drawer(e=None):
         dev_drawer_body.controls = build_dev_drawer_contents()
@@ -578,10 +665,20 @@ def launch_flet_app(page: ft.Page):
             )
         return ft.ListView(controls=rows, spacing=9, padding=pad(all_val=14))
 
+    back_btn = ft.IconButton(
+        icon=ft.Icons.ARROW_BACK,
+        icon_color="#e1fbf0",
+        icon_size=18,
+        tooltip="Back",
+        visible=False,
+        on_click=lambda e: handle_android_back(e),
+    )
+
     def render_active_tab():
         dev_drawer_body.controls = build_dev_drawer_contents()
         summary = get_dashboard_summary()
         idx = active_tab[0]
+        back_btn.visible = idx != 0
         if idx == 0:
             live_home = _try_import("src.ui.home_view", "build_home_view")
             body_container.content = live_home(page, summary) if live_home else fallback_home(summary)
@@ -595,14 +692,20 @@ def launch_flet_app(page: ft.Page):
 
     nav = ft.NavigationBar(
         selected_index=0,
-        bgcolor="#0F172A",
-        on_change=lambda e: (active_tab.__setitem__(0, e.control.selected_index), render_active_tab()),
+        bgcolor="#0D1915",
+        on_change=lambda e: switch_tab(e.control.selected_index),
         destinations=[
             ft.NavigationBarDestination(icon=ft.Icons.ACCOUNT_BALANCE_WALLET, label="Home"),
             ft.NavigationBarDestination(icon=ft.Icons.QR_CODE_SCANNER, label="Scan & Pay"),
             ft.NavigationBarDestination(icon=ft.Icons.PIE_CHART, label="Analytics"),
         ],
     )
+
+    # Wire Android Back-button / view-pop handler so Back returns to previous tab cleanly
+    try:
+        page.on_view_pop = lambda e: handle_android_back(e)
+    except Exception:
+        pass
 
     # Wire Android/Desktop lifecycle resume verification popup if available
     register_resume = _try_import("src.ui.popups", "register_lifecycle_resume_listener")
@@ -614,18 +717,18 @@ def launch_flet_app(page: ft.Page):
 
     top_bar = ft.Container(
         content=ft.Row([
-            ft.Text("ExpTracker", size=18, weight=ft.FontWeight.BOLD, color="#F8FAFC"),
+            ft.Row([back_btn, ft.Text("ExpTracker", size=18, weight=ft.FontWeight.BOLD, color="#e1fbf0")], spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ft.IconButton(
                 icon=ft.Icons.TUNE,
-                icon_color="#64748B",
+                icon_color="#7FA396",
                 icon_size=18,
                 tooltip="Dev Drawer",
                 on_click=open_dev_drawer,
             ),
         ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-        padding=pad(l=16, r=8, t=6, b=6),
-        bgcolor="#0B0F19",
-        border=border_bottom("#1E293B", 1.0),
+        padding=pad(l=12, r=8, t=6, b=6),
+        bgcolor="#010a07",
+        border=border_bottom("#1E332B", 1.0),
     )
 
     page.add(

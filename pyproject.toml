@@ -1,10 +1,12 @@
 [project]
 name = "exptracker-upi"
-version = "0.1.5"
+version = "0.1.6"
 description = "Automated Expenditure Tracker with QR-Integrated UPI Payment Log Analysis"
 requires-python = ">=3.12"
 dependencies = [
     "flet>=0.24.0",
+    "flet-camera>=1.0.0",
+    "flet-permission-handler>=1.0.0",
 ]
 
 [tool.flet]
