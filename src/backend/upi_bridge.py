@@ -2,18 +2,20 @@
 Automated Expenditure Tracker - Backend UPI Intent & State Preserver Bridge
 Module: src/backend/upi_bridge.py
 Owner: Anuj Kushwaha (Backend Developer)
-Milestone: M1 Cycle 2 (#75 — Part of #74)
-Branch: feature/m1-c2-upi-auto-return
+Milestone: M1 Cycle 3 (#85 — Part of #83)
+Branch: feature/m1-c3-upi-return-psp
 
 Responsibilities:
-1. Strict VPA syntax pre-check (user@handle) before pending write or intent launch.
+1. Strict VPA syntax pre-check (user@handle) + non-blocking known-PSP handle check
+   (flags unrecognized handles like abc@rty without blocking valid custom VPAs).
 2. NPCI UPI 2.0 Signed Deep Link generation (preserves mc, sign, orgid, tr, mode, tid).
-3. Hybrid Android UPI Launcher:
-   - Tries native Android startActivityForResult (via PyJNIus) to capture explicit
-     SUCCESS / FAILURE / SUBMITTED intent extras automatically.
-   - Falls back cleanly to Flet 0.80+/1.0+ async page.launch_url / ft.UrlLauncher.
-   - Installs a debounced, non-blocking RESUMED lifecycle guard so returning via Back
-     or app switcher never freezes the Flet UI or opens duplicate popups.
+3. Hybrid Android UPI Launcher & Hardened 1-Tap Fallback:
+   - Tries native Android startActivityForResult (via PyJNIus) WITHOUT FLAG_ACTIVITY_NEW_TASK
+     so Android delivers onActivityResult when supported, capturing launch-path diagnostics.
+   - Falls back cleanly to Flet 0.80+/1.0+ async LaunchMode.EXTERNAL_APPLICATION launcher.
+   - Hardens the debounced, non-blocking RESUMED lifecycle guard (tracks background pause
+     + DB pending-row fallback) so Android 13 / MIUI devices (e.g. Redmi 10) that stay inside
+     the UPI app always surface the 1-Tap Confirm popup cleanly once on manual return.
 4. Atomic rollback on failure/cancel/invalid VPA: commits to transactions / merchant_tags
    only on confirmed payment.
 """
@@ -69,7 +71,32 @@ UPI_APP_PACKAGES: Dict[str, str] = {
     "phonepe": "com.phonepe.app",
     "paytm": "net.one97.paytm",
     "bhim": "in.org.npci.upiapp",
+    "jiofinance": "com.jio.jiofinance",
+    "navi": "com.naviapp",
 }
+
+# Curated NPCI / Indian PSP handle set for non-blocking typo warnings.
+# Never used to hard-block valid custom/merchant handles.
+KNOWN_UPI_PSP_HANDLES = frozenset({
+    # Major UPI apps
+    "okaxis", "okhdfcbank", "okicici", "oksbi",
+    "ybl", "ibl", "axl",
+    "paytm", "ptyes", "ptaxis", "ptsbi", "pthdfc",
+    "upi", "jio", "jiopay",
+    "apl", "rapl", "yapl",
+    "naviaxis", "superyes", "jupiteraxis", "sliceaxis", "cred",
+    "fampay", "fam", "freecharge", "ikwik", "pingpay",
+    "waicici", "wahdfcbank", "waaxis", "wasbi",
+    # Major Indian banks
+    "airtel", "airtelpaymentsbank", "postbank",
+    "sbi", "hdfcbank", "icici", "axisbank", "axisb",
+    "kotak", "kotak811", "kmb", "indus",
+    "yesbank", "yesg", "yespay", "rbl",
+    "idfcbank", "idfcfirst", "federal", "fed",
+    "barodampay", "bob", "pnb", "cnrb", "canarabank",
+    "unionbank", "indianbank", "iob", "uco", "centralbank", "mahb", "boi",
+    "aubank", "hsbc", "citi", "sc", "db", "dbs", "equitas", "bandhan", "ujjivan",
+})
 
 UPI_ACTIVITY_REQUEST_CODE = 10074
 
@@ -77,8 +104,13 @@ _LAST_DISPATCHED_INTENT: Dict[str, Any] = {
     "internal_id": None,
     "intent_uri": None,
     "platform": "desktop",
+    "launch_reason": "",
+    "launched_at": None,
+    "awaiting_return": False,
+    "saw_background_pause": False,
     "auto_resolved_ids": set(),
     "last_upi_status": None,
+    "requires_1tap_fallback": False,
 }
 
 _RESUME_LOCK = threading.Lock()
@@ -91,10 +123,53 @@ def validate_upi_vpa(vpa: str) -> bool:
     return validate_vpa_syntax(vpa)
 
 
+def check_vpa_psp_handle(vpa: str) -> Dict[str, Any]:
+    """
+    Non-blocking check for whether a syntactically valid VPA uses a commonly
+    recognized Indian UPI PSP handle (flags typos like abc@rty without blocking
+    valid custom/merchant VPAs like modx@ptyes or sum-404@jio).
+    """
+    cleaned = (vpa or "").strip().lower()
+    if not validate_vpa_syntax(cleaned) or "@" not in cleaned:
+        return {
+            "vpa": cleaned,
+            "is_valid_syntax": False,
+            "psp_handle": "",
+            "is_known_psp": False,
+            "warning": None,
+        }
+    handle = cleaned.rsplit("@", 1)[1].strip()
+    is_known = handle in KNOWN_UPI_PSP_HANDLES
+    warning = None if is_known else (
+        f"Unrecognized UPI handle '@{handle}'. Double-check before paying (valid custom VPAs can still proceed)."
+    )
+    return {
+        "vpa": cleaned,
+        "is_valid_syntax": True,
+        "psp_handle": handle,
+        "is_known_psp": is_known,
+        "warning": warning,
+    }
+
+
+def get_last_launch_diagnostics() -> Dict[str, Any]:
+    """Returns a snapshot of the latest UPI launch path and fallback diagnostics."""
+    return {
+        "internal_id": _LAST_DISPATCHED_INTENT.get("internal_id"),
+        "platform": _LAST_DISPATCHED_INTENT.get("platform"),
+        "launch_reason": _LAST_DISPATCHED_INTENT.get("launch_reason"),
+        "launched_at": _LAST_DISPATCHED_INTENT.get("launched_at"),
+        "awaiting_return": bool(_LAST_DISPATCHED_INTENT.get("awaiting_return", False)),
+        "last_upi_status": _LAST_DISPATCHED_INTENT.get("last_upi_status"),
+        "requires_1tap_fallback": bool(_LAST_DISPATCHED_INTENT.get("requires_1tap_fallback", False)),
+    }
+
+
 def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
     """
     Parses a raw UPI deep-link URI or shorthand VPA address into structured fields.
     Preserves NPCI UPI 2.0 parameters: pa, pn, am, cu, mc, tr, tid, sign, orgid, mode.
+    Also attaches non-blocking PSP handle metadata (psp_handle, is_known_psp, psp_warning).
     """
     cleaned = (raw_uri or "").strip()
     if not cleaned:
@@ -106,6 +181,7 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
             if not validate_vpa_syntax(vpa):
                 raise ValueError(f"Invalid UPI VPA syntax: {vpa!r}. Expected user@handle.")
             name = vpa.split("@")[0].replace(".", " ").replace("_", " ").title()
+            psp = check_vpa_psp_handle(vpa)
             return {
                 "pa": vpa,
                 "pn": name or "Merchant",
@@ -117,6 +193,9 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
                 "sign": None,
                 "orgid": None,
                 "mode": "00",
+                "psp_handle": psp["psp_handle"],
+                "is_known_psp": psp["is_known_psp"],
+                "psp_warning": psp["warning"],
                 "raw_params": {"pa": vpa, "pn": name or "Merchant", "cu": "INR"},
             }
         cleaned = f"upi://pay?pa={cleaned}&pn=Merchant"
@@ -136,6 +215,7 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
     payee_name = raw_params.get("pn", "").strip()
     if not payee_name and payee_vpa:
         payee_name = payee_vpa.split("@")[0].replace(".", " ").replace("_", " ").title()
+    psp = check_vpa_psp_handle(payee_vpa)
 
     return {
         "pa": payee_vpa,
@@ -148,6 +228,9 @@ def parse_upi_uri(raw_uri: str) -> Dict[str, Any]:
         "sign": raw_params.get("sign"),
         "orgid": raw_params.get("orgid"),
         "mode": raw_params.get("mode", "00"),
+        "psp_handle": psp["psp_handle"],
+        "is_known_psp": psp["is_known_psp"],
+        "psp_warning": psp["warning"],
         "raw_params": raw_params,
     }
 
@@ -330,18 +413,39 @@ def _notify_launch_error(page: Optional[Any], message: str) -> None:
         pass
 
 
+def _get_external_launch_mode() -> Any:
+    """Returns ft.LaunchMode.EXTERNAL_APPLICATION when available on Flet 0.80+/1.0+."""
+    try:
+        import flet as ft  # type: ignore
+
+        launch_mode_enum = getattr(ft, "LaunchMode", None)
+        return getattr(launch_mode_enum, "EXTERNAL_APPLICATION", None) if launch_mode_enum else None
+    except Exception:
+        return None
+
+
 def _launch_via_flet(intent_uri: str, page: Optional[Any] = None) -> bool:
     """
     Invokes Flet's page.launch_url(intent_uri) or ft.UrlLauncher().launch_url(intent_uri),
-    forcing LaunchMode.EXTERNAL_APPLICATION on Flet 0.80+/1.0+ so Android opens
-    external UPI apps (GPay/PhonePe/Paytm/BHIM) instead of hanging in an in-app view.
+    preferring LaunchMode.EXTERNAL_APPLICATION on Flet 0.80+/1.0+ so Android 13 / MIUI
+    opens external UPI apps cleanly instead of stalling in an in-app view.
     """
+    ext_mode = _get_external_launch_mode()
+
     def _on_async_err(exc: Exception) -> None:
         _LAST_DISPATCHED_INTENT["platform"] = "mobile_launch_failed"
+        _LAST_DISPATCHED_INTENT["launch_reason"] = f"flet_async_error: {exc}"
+        _LAST_DISPATCHED_INTENT["awaiting_return"] = False
         _notify_launch_error(page, f"No UPI app found or launch blocked: {exc}")
 
     if page is not None and hasattr(page, "launch_url") and callable(page.launch_url):
-        res = page.launch_url(intent_uri)
+        try:
+            if ext_mode is not None:
+                res = page.launch_url(intent_uri, mode=ext_mode)
+            else:
+                res = page.launch_url(intent_uri)
+        except TypeError:
+            res = page.launch_url(intent_uri)
         if inspect.iscoroutine(res):
             return _schedule_flet_coroutine(res, page=page, on_error=_on_async_err)
         return True if res is None else bool(res)
@@ -353,8 +457,6 @@ def _launch_via_flet(intent_uri: str, page: Optional[Any] = None) -> bool:
         if url_launcher_cls is not None:
             launcher = url_launcher_cls()
             if hasattr(launcher, "launch_url") and callable(launcher.launch_url):
-                launch_mode_enum = getattr(ft, "LaunchMode", None)
-                ext_mode = getattr(launch_mode_enum, "EXTERNAL_APPLICATION", None) if launch_mode_enum else None
                 try:
                     if ext_mode is not None:
                         res = launcher.launch_url(intent_uri, mode=ext_mode)
@@ -367,6 +469,7 @@ def _launch_via_flet(intent_uri: str, page: Optional[Any] = None) -> bool:
                     return _schedule_flet_coroutine(res, page=page, on_error=_on_async_err)
                 return True if res is None else bool(res)
     except Exception as exc:
+        _LAST_DISPATCHED_INTENT["launch_reason"] = f"flet_launcher_error: {exc}"
         print(f"[UPI Bridge Flet Launcher Error] {exc}")
 
     return False
@@ -414,7 +517,8 @@ def _launch_via_android_activity_result(
     """
     Attempts native Android startActivityForResult via PyJNIus so explicit
     SUCCESS / FAILURE / SUBMITTED intent extras are captured automatically.
-    Returns True if native dispatch succeeded, False to fall back to Flet launch_url.
+    Explicitly avoids FLAG_ACTIVITY_NEW_TASK (which cancels onActivityResult on
+    Android 13 / MIUI) and records the exact fallback reason if unavailable.
     """
     try:
         from jnius import autoclass  # type: ignore
@@ -426,6 +530,7 @@ def _launch_via_android_activity_result(
 
         current_activity = getattr(PythonActivity, "mActivity", None)
         if current_activity is None:
+            _LAST_DISPATCHED_INTENT["launch_reason"] = "native_no_active_activity"
             return False
 
         intent = Intent(Intent.ACTION_VIEW, Uri.parse(intent_uri))
@@ -465,9 +570,57 @@ def _launch_via_android_activity_result(
 
         android_activity.bind(on_activity_result=_on_activity_result)
         current_activity.startActivityForResult(intent, UPI_ACTIVITY_REQUEST_CODE)
+        _LAST_DISPATCHED_INTENT["launch_reason"] = "native_start_activity_for_result"
         return True
-    except Exception:
+    except ImportError:
+        # Expected in Flet/Flutter APKs where org.kivy.android.PythonActivity is absent
+        _LAST_DISPATCHED_INTENT["launch_reason"] = "pyjnius_unavailable_flutter_apk"
         return False
+    except Exception as exc:
+        _LAST_DISPATCHED_INTENT["launch_reason"] = f"native_launch_error: {exc}"
+        print(f"[UPI Bridge Native Fallback] {exc}")
+        return False
+
+
+def _trigger_1tap_fallback_check(
+    page: Optional[Any],
+    db_path: str,
+    on_resolved: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> None:
+    """
+    DB-backed 1-Tap fallback check on RESUMED: ensures that even if Android 13 / MIUI
+    (e.g. Redmi 10) kept the user inside the UPI app or recreated the Flet activity,
+    any unresolved PENDING row still surfaces the confirmation popup cleanly once.
+    """
+    if get_unresolved_pending is None:
+        return
+    try:
+        pending = get_unresolved_pending(db_path)
+    except Exception as exc:
+        print(f"[UPI Bridge Resume Guard] Pending lookup failed: {exc}")
+        return
+
+    if not pending:
+        _LAST_DISPATCHED_INTENT["awaiting_return"] = False
+        if callable(on_resolved):
+            try:
+                on_resolved({"success": True, "auto_resolved": True})
+            except Exception:
+                pass
+        return
+
+    latest = pending[0]
+    latest_id = latest.get("internal_id")
+    if latest_id is not None and latest_id in _LAST_DISPATCHED_INTENT["auto_resolved_ids"]:
+        return
+
+    _LAST_DISPATCHED_INTENT["requires_1tap_fallback"] = True
+    try:
+        from src.ui.popups import show_resume_verification_popup
+
+        show_resume_verification_popup(page, pending_txn=latest, on_resolved=on_resolved)
+    except Exception as exc:
+        print(f"[UPI Bridge Resume Guard] 1-Tap popup trigger skipped: {exc}")
 
 
 def install_nonblocking_resume_guard(
@@ -477,8 +630,9 @@ def install_nonblocking_resume_guard(
 ) -> None:
     """
     Wraps page.on_app_lifecycle_state_change with a debounced, non-blocking async guard.
-    Prevents RESUMED UI freezes when returning via Android Back or app switcher, and
-    suppresses the 1-Tap popup when startActivityForResult already auto-resolved the txn.
+    Prevents RESUMED UI freezes when returning via Android Back or app switcher, tracks
+    background pause -> resume transitions, and suppresses the 1-Tap popup when
+    startActivityForResult already auto-resolved the transaction.
     """
     if page is None or getattr(page, "_upi_bridge_resume_guarded", False):
         return
@@ -488,6 +642,15 @@ def install_nonblocking_resume_guard(
     def _safe_lifecycle_handler(e: Any) -> None:
         global _LAST_RESUME_TS
         state_str = str(getattr(e, "state", getattr(e, "data", e))).upper()
+        if any(tok in state_str for tok in ("PAUSE", "INACTIVE", "HIDDEN", "DETACH")):
+            _LAST_DISPATCHED_INTENT["saw_background_pause"] = True
+            if callable(prev_handler):
+                try:
+                    prev_handler(e)
+                except Exception:
+                    pass
+            return
+
         if "RESUME" not in state_str:
             if callable(prev_handler):
                 try:
@@ -501,13 +664,15 @@ def install_nonblocking_resume_guard(
             if (now - _LAST_RESUME_TS) < _RESUME_COOLDOWN_SEC:
                 return
             _LAST_RESUME_TS = now
+        _LAST_DISPATCHED_INTENT["saw_background_pause"] = False
 
         async def _deferred_resume_work() -> None:
-            # Yield briefly so Android's Flutter surface finishes re-attaching on RESUMED
-            await asyncio.sleep(0.15)
+            # Yield briefly so Android 13 / MIUI Flutter surface finishes re-attaching
+            await asyncio.sleep(0.20)
             last_id = _LAST_DISPATCHED_INTENT.get("internal_id")
             if last_id is not None and last_id in _LAST_DISPATCHED_INTENT["auto_resolved_ids"]:
                 # Already auto-resolved via startActivityForResult -> skip 1-Tap popup!
+                _LAST_DISPATCHED_INTENT["awaiting_return"] = False
                 return
             if callable(prev_handler):
                 try:
@@ -516,13 +681,9 @@ def install_nonblocking_resume_guard(
                         await res
                 except Exception as exc:
                     print(f"[UPI Bridge Resume Guard] Lifecycle handler error: {exc}")
-            elif callable(on_resolved) and get_unresolved_pending is not None:
-                try:
-                    pending = get_unresolved_pending(db_path)
-                    if not pending:
-                        on_resolved({"success": True, "auto_resolved": True})
-                except Exception:
-                    pass
+                    _trigger_1tap_fallback_check(page, db_path, on_resolved=on_resolved)
+            else:
+                _trigger_1tap_fallback_check(page, db_path, on_resolved=on_resolved)
 
         if hasattr(page, "run_task") and callable(page.run_task):
             page.run_task(_deferred_resume_work)
@@ -531,6 +692,7 @@ def install_nonblocking_resume_guard(
                 prev_handler(e)
             except Exception as exc:
                 print(f"[UPI Bridge Resume Guard] Sync fallback error: {exc}")
+                _trigger_1tap_fallback_check(page, db_path, on_resolved=on_resolved)
 
     try:
         page.on_app_lifecycle_state_change = _safe_lifecycle_handler
@@ -558,6 +720,9 @@ def launch_upi_intent(
         return False
 
     _LAST_DISPATCHED_INTENT["intent_uri"] = intent_uri
+    _LAST_DISPATCHED_INTENT["launched_at"] = time.time()
+    _LAST_DISPATCHED_INTENT["awaiting_return"] = True
+    _LAST_DISPATCHED_INTENT["requires_1tap_fallback"] = False
     if internal_id is not None:
         _LAST_DISPATCHED_INTENT["internal_id"] = internal_id
 
@@ -583,14 +748,18 @@ def launch_upi_intent(
             launched = _launch_via_flet(intent_uri, page=page)
             if launched:
                 _LAST_DISPATCHED_INTENT["platform"] = "flet_mobile_launcher"
+                _LAST_DISPATCHED_INTENT["requires_1tap_fallback"] = True
                 return True
         except Exception as exc:
+            _LAST_DISPATCHED_INTENT["launch_reason"] = f"mobile_launch_exception: {exc}"
             print(f"[UPI Bridge Android Error] Mobile UPI launch failed: {exc}")
         _LAST_DISPATCHED_INTENT["platform"] = "mobile_launch_failed"
+        _LAST_DISPATCHED_INTENT["awaiting_return"] = False
         return False
 
     # Desktop simulator safe mode (prevents Windows 'no app associated with upi://' popup error)
     _LAST_DISPATCHED_INTENT["platform"] = "desktop_simulator"
+    _LAST_DISPATCHED_INTENT["launch_reason"] = "desktop_safe_mode"
     print(f"[UPI Bridge Desktop Simulator] Intent ready -> {intent_uri}")
     return True
 
@@ -605,10 +774,11 @@ def initiate_upi_intent_flow(
     on_result: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """
-    Core M1-C2 Pipeline:
+    Core M1-C3 Pipeline:
     1. Validates amount > 0 and VPA syntax (user@handle) BEFORE any DB write or launch.
     2. Preserves NPCI UPI 2.0 signed parameters via build_signed_upi_uri().
-    3. Logs PENDING row in pending_transactions (never touches merchant_tags until confirmed).
+    3. Attaches non-blocking PSP handle warning metadata (never blocks valid custom VPAs).
+    4. Logs PENDING row in pending_transactions (never touches merchant_tags until confirmed).
     """
     if float(amount) <= 0:
         raise ValueError(f"Amount must be greater than zero, received {amount}")
@@ -667,6 +837,11 @@ def initiate_upi_intent_flow(
         "amount": round(float(amount), 2),
         "status": "PENDING",
         "launched": launched,
+        "psp_handle": parsed.get("psp_handle", ""),
+        "is_known_psp": bool(parsed.get("is_known_psp", False)),
+        "psp_warning": parsed.get("psp_warning"),
+        "launch_mode": _LAST_DISPATCHED_INTENT.get("platform"),
+        "requires_1tap_fallback": bool(_LAST_DISPATCHED_INTENT.get("requires_1tap_fallback", False)),
     }
 
 
@@ -685,6 +860,8 @@ def handle_upi_return_callback(
     """
     parsed = parse_upi_response_string(response_str)
     if parsed["status"] == "PENDING":
+        _LAST_DISPATCHED_INTENT["requires_1tap_fallback"] = True
+        _LAST_DISPATCHED_INTENT["last_upi_status"] = parsed["upi_status"]
         return {
             "success": True,
             "auto_resolved": False,
@@ -708,6 +885,9 @@ def handle_upi_return_callback(
         res["requires_1tap_fallback"] = False
         res["upi_status"] = parsed["upi_status"]
         _LAST_DISPATCHED_INTENT["auto_resolved_ids"].add(internal_id)
+        _LAST_DISPATCHED_INTENT["awaiting_return"] = False
+        _LAST_DISPATCHED_INTENT["requires_1tap_fallback"] = False
+        _LAST_DISPATCHED_INTENT["last_upi_status"] = parsed["upi_status"]
         return res
 
     return {"success": False, "error": "resolve_pending_txn unavailable"}
@@ -846,6 +1026,26 @@ if __name__ == "__main__":
                 pass
 
     print("[PASS] Test 5: End-to-end auto-return SUCCESS + atomic FAILURE rollback verified.")
+
+    # Test 6: Non-blocking known-PSP handle check (abc@rty warns, custom valid VPAs still pass)
+    unknown_psp = check_vpa_psp_handle("abc@rty")
+    assert unknown_psp["is_valid_syntax"] is True
+    assert unknown_psp["psp_handle"] == "rty"
+    assert unknown_psp["is_known_psp"] is False
+    assert unknown_psp["warning"] and "@rty" in unknown_psp["warning"]
+
+    parsed_unknown = parse_upi_uri("abc@rty")
+    assert parsed_unknown["pa"] == "abc@rty" and parsed_unknown["is_known_psp"] is False
+    assert parsed_unknown["psp_warning"] is not None
+
+    for known_vpa in ("modx@ptyes", "sum-404@jio", "sy1738372@oksbi", "zomato@icici", "user@ybl"):
+        res_known = check_vpa_psp_handle(known_vpa)
+        assert res_known["is_valid_syntax"] is True and res_known["is_known_psp"] is True
+        assert res_known["warning"] is None
+
+    diag = get_last_launch_diagnostics()
+    assert "platform" in diag and "launch_reason" in diag and "requires_1tap_fallback" in diag
+    print("[PASS] Test 6: Non-blocking known-PSP handle check & launch diagnostics passed.")
     print("==================================================")
-    print(" ALL M1-C2 #75 UPI BRIDGE UNIT TESTS PASSED! ")
+    print(" ALL M1-C3 #85 UPI BRIDGE UNIT TESTS PASSED! ")
     print("==================================================\n")
