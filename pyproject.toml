@@ -7,6 +7,8 @@ dependencies = [
     "flet>=0.24.0",
     "flet-camera>=1.0.0",
     "flet-permission-handler>=1.0.0",
+    "pillow",
+    "pyzbar",
 ]
 
 [tool.flet]
