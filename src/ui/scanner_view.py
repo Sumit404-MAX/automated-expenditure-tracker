@@ -1,16 +1,19 @@
 """
 src/ui/scanner_view.py
-Saurabh Yadav (Frontend UI - M1 Cycle 2: Live Camera QR + Async Gallery Picker + Bottom Sheet + Verify Category Picker)
+Saurabh Yadav (Frontend UI - M1 Cycle 3 Stabilization: #84)
+- [P0] Strict VPA validation (no uncaught ValueError on bad@x / a..b@upi, zero silent @oksbi auto-append) + clean inline error
+- [P1] Real-time QR auto-scan with aspect-ratio-correct 3:4 portrait preview, Flash blackout fix (in-place updates without detaching Camera), & multi-pass dark-theme/real QR decode
 Locked Moodboard Palette:
 - BG #010a07 | Card #0D1915 | Border #1E332B | Text #e1fbf0
 - Primary #7decba | Secondary #143d88 | Accent #3521de
-Option A:
-- Step 1 (SCAN): Live Camera Viewfinder (top ~55%) + floating Flash/Gallery/UPI ID pills + Expandable Saved Payees Bottom Sheet
-- Step 2 (VERIFY): Merchant Card + Inline Horizontal Scrollable Category Chips + Giant Amount + Pay via UPI App CTA
 """
 
+import asyncio
 import inspect
+import os
+import re
 import sqlite3
+import tempfile
 import urllib.parse
 import flet as ft
 from src.db.seed_mock_data import DB_FILE
@@ -68,6 +71,44 @@ TEST_QR_PRESETS = [
     ),
 ]
 
+_VPA_LOCAL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,62}[A-Za-z0-9])?$")
+_VPA_HANDLE_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,30}[A-Za-z0-9])?$")
+
+
+def _validate_vpa_strict(vpa: str) -> tuple[bool, str]:
+    """
+    Validates a UPI VPA strictly on the client before calling backend URI builders.
+    Never auto-appends '@oksbi' or any default PSP handle.
+    Returns (is_valid, error_message).
+    """
+    cleaned = (vpa or "").strip()
+    if not cleaned:
+        return False, "Enter a UPI ID (e.g. name@okaxis)."
+    if any(ch.isspace() for ch in cleaned):
+        return False, "UPI ID cannot contain spaces."
+    if cleaned.count("@") != 1:
+        return False, "Include a valid @handle (e.g. name@okaxis)."
+
+    local, handle = cleaned.split("@", 1)
+    if len(local) < 2 or ".." in local or not _VPA_LOCAL_RE.match(local):
+        return False, "Invalid UPI username before '@'. Avoid '..' or special symbols."
+    if len(handle) < 2 or ".." in handle or not _VPA_HANDLE_RE.match(handle):
+        return False, "Invalid bank handle after '@' (e.g. @okaxis, @ybl, @icici)."
+
+    # Optional sync with backend validate_upi_vpa if exposed
+    live_validator = _try_import("src.backend.upi_bridge", "validate_upi_vpa")
+    if callable(live_validator):
+        try:
+            res = live_validator(cleaned)
+            if res is False:
+                return False, "Invalid UPI ID format. Expected name@bank."
+        except ValueError as exc:
+            return False, str(exc) or "Invalid UPI ID format. Expected name@bank."
+        except Exception:
+            pass
+
+    return True, ""
+
 
 def _pad(left: float = 0, top: float = 0, right: float = 0, bottom: float = 0) -> ft.Padding:
     return ft.Padding(left=left, top=top, right=right, bottom=bottom)
@@ -118,6 +159,18 @@ def _notify(page: ft.Page, message: str, bgcolor: str = CARD) -> None:
             page.open(snack)
 
 
+def _is_scanner_tab_active(page: ft.Page) -> bool:
+    if page is None:
+        return False
+    try:
+        root = page.controls[0]
+        root_col = getattr(root, "content", root)
+        nav_bar = root_col.controls[2]
+        return getattr(nav_bar, "selected_index", 1) == 1
+    except Exception:
+        return True
+
+
 def _switch_main_tab(page: ft.Page, tab_index: int) -> None:
     if page is None:
         return
@@ -165,28 +218,6 @@ def _primary_btn(label: str, on_click, icon=None, height: float = 46, expand: bo
     )
 
 
-def _action_pill(icon, label: str, on_click, active: bool = False) -> ft.Container:
-    return ft.Container(
-        content=ft.Row(
-            [
-                ft.Icon(icon, size=15, color=TEXT if active else PRIMARY),
-                ft.Text(label, size=11, weight=ft.FontWeight.W_600, color=TEXT, no_wrap=True),
-            ],
-            spacing=5,
-            alignment=ft.MainAxisAlignment.CENTER,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        ),
-        height=36,
-        padding=_pad(10, 0, 10, 0),
-        bgcolor=SECONDARY if active else CARD,
-        border=_border(ACCENT if active else BORDER, 1.0),
-        border_radius=10,
-        on_click=on_click,
-        expand=True,
-        alignment=_center_align(),
-    )
-
-
 def _fetch_saved_payees(db_path: str = DB_FILE, limit: int = 8) -> list:
     ensure_db_ready(db_path)
     with sqlite3.connect(db_path) as conn:
@@ -204,6 +235,116 @@ def _fetch_saved_payees(db_path: str = DB_FILE, limit: int = 8) -> list:
     return [{"vpa": r[0], "name": r[1] or r[0]} for r in rows]
 
 
+def _decode_qr_from_image(file_path: str) -> str:
+    """
+    Multi-pass QR decoder supporting real camera captures (PhonePe/GPay standees)
+    and dark-theme gallery QR PNGs (e.g. SBI dark-mode QR) without numpy/cv2.
+    """
+    if not file_path or not os.path.exists(file_path):
+        return ""
+
+    live_decoder = _try_import("src.backend.upi_bridge", "decode_qr_image")
+
+    def _try_live(path: str) -> str:
+        if not callable(live_decoder):
+            return ""
+        try:
+            res = str(live_decoder(path) or "").strip()
+            return res
+        except Exception:
+            return ""
+
+    # Pass 0: Try backend decoder directly on original file
+    direct = _try_live(file_path)
+    if direct:
+        return direct
+
+    # Multi-pass Pillow preprocessing (pure Python + PIL, zero numpy/cv2)
+    try:
+        from PIL import Image, ImageOps
+    except Exception:
+        return ""
+
+    try:
+        zbar_decode = None
+        try:
+            from pyzbar.pyzbar import decode as zbar_decode
+        except Exception:
+            zbar_decode = None
+
+        def _zbar_read(img_obj) -> str:
+            if zbar_decode is None:
+                return ""
+            try:
+                hits = zbar_decode(img_obj)
+                for h in hits:
+                    txt = h.data.decode("utf-8", errors="ignore").strip()
+                    if txt:
+                        return txt
+            except Exception:
+                pass
+            return ""
+
+        with Image.open(file_path) as raw_img:
+            img = ImageOps.exif_transpose(raw_img)
+            # Resize huge phone camera photos for faster, more accurate QR detection
+            max_side = max(img.width, img.height)
+            if max_side > 1200:
+                scale = 1200.0 / float(max_side)
+                img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
+
+            gray = img.convert("L")
+            auto_gray = ImageOps.autocontrast(gray)
+            inv_gray = ImageOps.autocontrast(ImageOps.invert(gray))
+
+            # Center 75% crop helps when live camera captures include busy surroundings
+            cw, ch = int(gray.width * 0.75), int(gray.height * 0.75)
+            cx, cy = (gray.width - cw) // 2, (gray.height - ch) // 2
+            center_gray = auto_gray.crop((cx, cy, cx + cw, cy + ch))
+            center_inv = inv_gray.crop((cx, cy, cx + cw, cy + ch))
+
+            candidates = [
+                img,
+                auto_gray,
+                inv_gray,  # Solves dark-theme SBI / GPay QR PNGs
+                center_gray,
+                center_inv,
+                auto_gray.point(lambda p: 255 if p > 128 else 0, mode="1"),
+                inv_gray.point(lambda p: 255 if p > 128 else 0, mode="1"),
+                auto_gray.point(lambda p: 255 if p > 165 else 0, mode="1"),
+            ]
+
+            for cand in candidates:
+                decoded = _zbar_read(cand)
+                if decoded:
+                    return decoded
+
+            # If backend live_decoder is available (e.g. Android native decoder) but failed on raw dark QR,
+            # feed it the inverted + autocontrast & center-cropped preprocessed variants via temp PNG
+            if callable(live_decoder):
+                for variant in (inv_gray, auto_gray, center_gray, center_inv):
+                    tmp_path = None
+                    try:
+                        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+                            tmp_path = tf.name
+                        variant.save(tmp_path, format="PNG")
+                        decoded = _try_live(tmp_path)
+                        if decoded:
+                            return decoded
+                    except Exception:
+                        pass
+                    finally:
+                        if tmp_path:
+                            try:
+                                os.remove(tmp_path)
+                            except Exception:
+                                pass
+    except Exception:
+        pass
+
+    return ""
+
+
 # ============================================================================
 # 2. PRIMARY VIEW BUILDER: build_scanner_view(page=None) -> ft.Control
 # ============================================================================
@@ -211,11 +352,17 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
     ensure_db_ready()
     root_holder = ft.Container(expand=True, bgcolor=BG, padding=_pad(14, 12, 14, 10))
 
+    session_token = object()
+    if page is not None:
+        setattr(page, "_scanner_session_token", session_token)
+
     state = {
         "step": "SCAN",  # "SCAN" | "VERIFY"
         "flash_on": False,
         "show_manual": False,
         "sheet_expanded": False,
+        "manual_vpa": "",
+        "manual_error": "",
         "raw_qr": "",
         "payee_vpa": "",
         "payee_name": "",
@@ -225,24 +372,124 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         "selected_cat_id": 6,
     }
 
-    def _enter_verify_from_qr(raw_input: str, preset_name: str = None) -> None:
+    # Persistent UI refs for in-place updates on Step 1 (prevents Camera detachment / Flash blackout)
+    scan_refs = {
+        "manual_tf": None,
+        "manual_err_txt": None,
+        "manual_panel": None,
+        "flash_pill": None,
+        "flash_icon": None,
+        "flash_label": None,
+        "upi_pill": None,
+        "upi_icon": None,
+        "upi_label": None,
+        "viewfinder_frame": None,
+        "viewfinder_card": None,
+        "scan_status_txt": None,
+        "bottom_sheet": None,
+        "sheet_toggle_txt": None,
+        "scan_step_root": None,
+        "verify_step_holder": None,
+    }
+
+    def _sync_viewfinder_size() -> None:
+        vf = scan_refs.get("viewfinder_frame")
+        if vf is None:
+            return
+        compact = state["sheet_expanded"] or state["show_manual"]
+        # Preserve exact 3:4 portrait aspect ratio in both normal and compact sizes
+        vf.width = 135 if compact else 225
+        vf.height = 180 if compact else 300
+
+    def _set_manual_error(msg: str) -> None:
+        state["manual_error"] = msg
+        err_txt = scan_refs.get("manual_err_txt")
+        tf = scan_refs.get("manual_tf")
+        if err_txt is not None:
+            err_txt.value = msg
+            err_txt.visible = bool(msg)
+        if tf is not None:
+            tf.border_color = DANGER if msg else BORDER
+            tf.focused_border_color = DANGER if msg else PRIMARY
+        if page is not None:
+            page.update()
+
+    def _sync_manual_panel_ui(show: bool) -> None:
+        state["show_manual"] = show
+        if scan_refs.get("manual_panel") is not None:
+            scan_refs["manual_panel"].visible = show
+        if scan_refs.get("upi_icon") is not None:
+            scan_refs["upi_icon"].color = BG if show else PRIMARY
+        if scan_refs.get("upi_label") is not None:
+            scan_refs["upi_label"].color = BG if show else TEXT
+        if scan_refs.get("upi_pill") is not None:
+            scan_refs["upi_pill"].bgcolor = PRIMARY if show else CARD
+            scan_refs["upi_pill"].border = _border(PRIMARY if show else BORDER, 1.0)
+        _sync_viewfinder_size()
+
+    def _enter_verify_from_qr(raw_input: str, preset_name: str = None, from_manual: bool = False) -> bool:
         raw_clean = (raw_input or "").strip()
         if not raw_clean:
-            _notify(page, "Scan a UPI QR or enter a valid UPI ID.", DANGER)
-            return
-        parsed = parse_upi_uri(raw_clean)
+            msg = "Enter a UPI ID (e.g. name@okaxis) or scan a QR."
+            if from_manual:
+                _set_manual_error(msg)
+            else:
+                _notify(page, msg, DANGER)
+            return False
+
+        is_uri = "://" in raw_clean
+        if not is_uri:
+            # Strict VPA validation BEFORE parse_upi_uri (blocks silent @oksbi auto-append & ValueError crash)
+            ok, err_msg = _validate_vpa_strict(raw_clean)
+            if not ok:
+                if from_manual:
+                    _set_manual_error(err_msg)
+                else:
+                    _notify(page, err_msg, DANGER)
+                return False
+            safe_uri_input = (
+                f"upi://pay?pa={raw_clean}&pn={urllib.parse.quote(preset_name or raw_clean.split('@')[0])}&mc=0000&mode=02"
+            )
+        else:
+            safe_uri_input = raw_clean
+
+        try:
+            parsed = parse_upi_uri(safe_uri_input)
+        except ValueError as exc:
+            err_msg = str(exc) or "Invalid UPI ID or QR format."
+            if from_manual:
+                _set_manual_error(err_msg)
+            else:
+                _notify(page, err_msg, DANGER)
+            return False
+        except Exception:
+            err_msg = "Could not read UPI ID or QR code. Please check format."
+            if from_manual:
+                _set_manual_error(err_msg)
+            else:
+                _notify(page, err_msg, DANGER)
+            return False
+
         vpa = str(parsed.get("pa") or "").strip()
-        if "@" not in vpa or len(vpa.split("@")[0]) < 2 or len(vpa.split("@")[-1]) < 2:
-            _notify(page, "Invalid UPI ID format. Expected name@bank (e.g. merchant@okaxis).", DANGER)
-            return
-        name = preset_name or urllib.parse.unquote(str(parsed.get("pn") or "Merchant")).strip() or "Merchant"
-        am_val = float(parsed.get("am") or 0.0)
+        ok, err_msg = _validate_vpa_strict(vpa)
+        if not ok:
+            if from_manual:
+                _set_manual_error(err_msg)
+            else:
+                _notify(page, err_msg, DANGER)
+            return False
+
+        name = preset_name or urllib.parse.unquote(str(parsed.get("pn") or "")).strip() or vpa.split("@")[0]
+        try:
+            am_val = float(parsed.get("am") or 0.0)
+        except (TypeError, ValueError):
+            am_val = 0.0
         has_sig = bool(parsed.get("sign") or parsed.get("orgid"))
 
         tag_info = categorize_transaction(vpa, name)
         state["raw_qr"] = (
             raw_clean
-            if "://" in raw_clean
+            if is_uri
             else f"upi://pay?pa={vpa}&pn={urllib.parse.quote(name)}&mc=0000&mode=02"
         )
         state["payee_vpa"] = vpa
@@ -251,29 +498,11 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         state["amount_str"] = f"{am_val:.2f}" if am_val > 0 else ""
         state["note"] = ""
         state["selected_cat_id"] = int(tag_info.get("category_id", 6))
+        state["manual_error"] = ""
+        _sync_manual_panel_ui(False)
         state["step"] = "VERIFY"
-        state["show_manual"] = False
         render_step()
-
-    def _decode_qr_from_image(file_path: str) -> str:
-        # 1. Backend hook (if Anuj exposes decode_qr_image in upi_bridge.py)
-        live_decoder = _try_import("src.backend.upi_bridge", "decode_qr_image")
-        if callable(live_decoder):
-            try:
-                return str(live_decoder(file_path) or "").strip()
-            except Exception:
-                pass
-        # 2. Optional local decoder fallback (if Pillow + pyzbar are installed)
-        try:
-            from PIL import Image
-            from pyzbar.pyzbar import decode as zbar_decode
-
-            decoded = zbar_decode(Image.open(file_path))
-            if decoded:
-                return decoded[0].data.decode("utf-8", errors="ignore").strip()
-        except Exception:
-            pass
-        return ""
+        return True
 
     def _on_gallery_file_picked(e):
         files = getattr(e, "files", None) or []
@@ -291,7 +520,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         else:
             _notify(
                 page,
-                f"Selected '{file_name}', but no QR code could be decoded from the image.",
+                f"No UPI QR detected in '{file_name}'. Try a clearer screenshot or enter UPI ID.",
                 WARN,
             )
 
@@ -320,11 +549,17 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         except Exception:
             pass
 
-    # Hoist Android Camera creation & initialization out of _build_scan_step()
-    # so Flash / Sheet toggles never re-instantiate or re-initialize the camera
+    # Hoist Android Camera creation & initialization so Flash / Sheet / Manual toggles
+    # NEVER detach or re-create the native Camera preview (fixes Flash blackout)
     camera_control = None
     fc_mod = None
-    cam_state = {"init_started": False, "capturing": False}
+    cam_state = {
+        "init_started": False,
+        "initialized": False,
+        "capturing": False,
+        "toggling_flash": False,
+        "autoscan_started": False,
+    }
     try:
         import flet_camera as fc
 
@@ -333,6 +568,62 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
     except Exception:
         camera_control = None
 
+    async def _decode_camera_frame(manual_trigger: bool = False) -> bool:
+        if camera_control is None or not cam_state["initialized"]:
+            return False
+        if cam_state["capturing"] or cam_state["toggling_flash"]:
+            return False
+        cam_state["capturing"] = True
+        pic_path = ""
+        try:
+            pic = await camera_control.take_picture()
+            pic_path = str(getattr(pic, "path", pic) or "")
+            if not pic_path:
+                return False
+            decoded_uri = await asyncio.to_thread(_decode_qr_from_image, pic_path)
+            if decoded_uri and state["step"] == "SCAN":
+                # Accept UPI URIs or valid VPAs decoded from QR
+                if "upi://" in decoded_uri.lower() or "@" in decoded_uri:
+                    return _enter_verify_from_qr(decoded_uri)
+                elif manual_trigger:
+                    _notify(page, "QR detected, but it is not a UPI payment QR.", WARN)
+            elif manual_trigger:
+                _notify(page, "No UPI QR detected. Align QR inside the emerald frame.", WARN)
+            return False
+        except Exception as exc:
+            if manual_trigger:
+                _notify(page, f"Camera capture error: {exc}", DANGER)
+            return False
+        finally:
+            cam_state["capturing"] = False
+            if pic_path:
+                try:
+                    os.remove(pic_path)
+                except Exception:
+                    pass
+
+    async def _auto_scan_loop():
+        if cam_state["autoscan_started"]:
+            return
+        cam_state["autoscan_started"] = True
+        try:
+            while page is not None and getattr(page, "_scanner_session_token", None) is session_token:
+                await asyncio.sleep(1.0)
+                if getattr(page, "_scanner_session_token", None) is not session_token:
+                    break
+                if (
+                    state["step"] == "SCAN"
+                    and not state["show_manual"]
+                    and not state["sheet_expanded"]
+                    and cam_state["initialized"]
+                    and not cam_state["capturing"]
+                    and not cam_state["toggling_flash"]
+                    and _is_scanner_tab_active(page)
+                ):
+                    await _decode_camera_frame(manual_trigger=False)
+        finally:
+            cam_state["autoscan_started"] = False
+
     async def _init_android_camera():
         if camera_control is None or fc_mod is None or page is None or cam_state["init_started"]:
             return
@@ -340,13 +631,22 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         try:
             cams = await camera_control.get_available_cameras()
             if cams:
+                preset = getattr(fc_mod.ResolutionPreset, "MEDIUM", None) or getattr(
+                    fc_mod.ResolutionPreset, "HIGH", None
+                )
                 await camera_control.initialize(
                     description=cams[0],
-                    resolution_preset=getattr(fc_mod.ResolutionPreset, "HIGH", None),
+                    resolution_preset=preset,
                 )
+                cam_state["initialized"] = True
+                if scan_refs.get("scan_status_txt") is not None:
+                    scan_refs["scan_status_txt"].value = "Auto-scanning QR..."
                 page.update()
+                if hasattr(page, "run_task"):
+                    page.run_task(_auto_scan_loop)
         except Exception:
             cam_state["init_started"] = False
+            cam_state["initialized"] = False
 
     if camera_control is not None and page is not None and hasattr(page, "run_task"):
         try:
@@ -355,62 +655,74 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             pass
 
     async def _capture_and_decode_camera(e=None):
-        if camera_control is None or cam_state["capturing"]:
-            return
-        cam_state["capturing"] = True
-        try:
-            pic = await camera_control.take_picture()
-            pic_path = getattr(pic, "path", pic) if pic is not None else ""
-            decoded_uri = _decode_qr_from_image(str(pic_path)) if pic_path else ""
-            if decoded_uri:
-                _enter_verify_from_qr(decoded_uri)
-            else:
-                _notify(
-                    page,
-                    "No UPI QR detected in camera capture. Align QR inside frame and try again.",
-                    WARN,
-                )
-        except Exception as exc:
-            _notify(page, f"Camera capture error: {exc}", DANGER)
-        finally:
-            cam_state["capturing"] = False
+        await _decode_camera_frame(manual_trigger=True)
 
     # ------------------------------------------------------------------------
-    # STEP 1: LIVE CAMERA QR VIEWFINDER + EXPANDABLE SAVED PAYEES SHEET
+    # STEP 1: PERSISTENT LIVE CAMERA VIEWFINDER + EXPANDABLE SAVED PAYEES SHEET
     # ------------------------------------------------------------------------
-    def _build_scan_step() -> ft.Control:
+    def _build_scan_step_once() -> ft.Control:
+        def _on_manual_change(e):
+            state["manual_vpa"] = e.control.value or ""
+            if state["manual_error"]:
+                _set_manual_error("")
+
         manual_tf = ft.TextField(
-            label="Enter UPI ID (e.g. name@okaxis) or Paste QR URI",
-            value="",
-            text_size=12,
+            label="Enter UPI ID (e.g. name@okaxis)",
+            value=state["manual_vpa"],
+            text_size=13,
             height=46,
             color=TEXT,
             bgcolor=BG,
             border_color=BORDER,
-            focused_border_color=ACCENT,
+            focused_border_color=PRIMARY,
+            cursor_color=PRIMARY,
+            on_change=_on_manual_change,
+            on_submit=lambda e: _enter_verify_from_qr(manual_tf.value, from_manual=True),
         )
+        manual_err_txt = ft.Text(
+            "",
+            size=11,
+            color=DANGER,
+            weight=ft.FontWeight.W_600,
+            visible=False,
+        )
+        scan_refs["manual_tf"] = manual_tf
+        scan_refs["manual_err_txt"] = manual_err_txt
 
-        viewfinder_inner = (
-            camera_control
-            if camera_control is not None
-            else ft.Column(
+        scan_status_txt = ft.Text(
+            "Starting camera..." if camera_control is not None else "Point camera at any UPI QR",
+            size=10,
+            weight=ft.FontWeight.W_600,
+            color=PRIMARY if camera_control is not None else MUTED,
+        )
+        scan_refs["scan_status_txt"] = scan_status_txt
+
+        brackets_overlay = ft.Container(
+            padding=_pad(12, 12, 12, 12),
+            expand=True,
+            content=ft.Column(
                 [
                     ft.Row(
                         [_corner_bracket(True, True), _corner_bracket(True, False)],
                         alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                     ),
-                    ft.Column(
-                        [
-                            ft.Icon(ft.Icons.QR_CODE_SCANNER, size=48, color=PRIMARY),
-                            ft.Text("Align UPI QR inside frame", size=12, weight=ft.FontWeight.W_600, color=TEXT),
-                            ft.Text(
-                                "Flash ON • Live Camera Ready" if state["flash_on"] else "Point camera at any UPI QR",
-                                size=10,
-                                color=PRIMARY if state["flash_on"] else MUTED,
+                    ft.Container(
+                        padding=_pad(10, 4, 10, 4),
+                        bgcolor="#AA010a07" if camera_control is not None else "transparent",
+                        border_radius=12,
+                        content=ft.Column(
+                            (
+                                [scan_status_txt]
+                                if camera_control is not None
+                                else [
+                                    ft.Icon(ft.Icons.QR_CODE_SCANNER, size=44, color=PRIMARY),
+                                    ft.Text("Align UPI QR inside frame", size=12, weight=ft.FontWeight.W_600, color=TEXT),
+                                    scan_status_txt,
+                                ]
                             ),
-                        ],
-                        spacing=5,
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                            spacing=4,
+                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
                     ),
                     ft.Row(
                         [_corner_bracket(False, True), _corner_bracket(False, False)],
@@ -418,34 +730,124 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                     ),
                 ],
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                 expand=True,
-            )
+            ),
         )
 
+        # Aspect-ratio-correct 3:4 portrait camera preview with non-destructive Stack overlay
+        viewfinder_content = (
+            ft.Stack(
+                [
+                    camera_control,
+                    brackets_overlay,
+                ],
+                expand=True,
+            )
+            if camera_control is not None
+            else brackets_overlay
+        )
+
+        clip_hard = getattr(ft.ClipBehavior, "HARD_EDGE", None)
         viewfinder_frame = ft.Container(
-            width=205,
-            height=205 if not state["sheet_expanded"] else 135,
+            width=225,
+            height=300,  # Exact 3:4 portrait aspect ratio (no stretching)
             bgcolor=BG,
             border=_border(BORDER, 1.0),
             border_radius=16,
-            padding=_pad(12, 12, 12, 12),
+            clip_behavior=clip_hard,
+            padding=_pad(0, 0, 0, 0),
             on_click=_capture_and_decode_camera if camera_control is not None else None,
-            content=viewfinder_inner,
+            content=viewfinder_content,
         )
+        scan_refs["viewfinder_frame"] = viewfinder_frame
+
+        # Build mutable Flash & UPI ID pills (updated in-place without rebuilding Camera)
+        flash_icon = ft.Icon(ft.Icons.FLASHLIGHT_OFF, size=15, color=PRIMARY)
+        flash_label = ft.Text("Flash", size=11, weight=ft.FontWeight.W_600, color=TEXT, no_wrap=True)
+        scan_refs["flash_icon"] = flash_icon
+        scan_refs["flash_label"] = flash_label
+
+        def _sync_flash_pill():
+            on = state["flash_on"]
+            flash_icon.name = ft.Icons.FLASHLIGHT_ON if on else ft.Icons.FLASHLIGHT_OFF
+            flash_icon.color = BG if on else PRIMARY
+            flash_label.color = BG if on else TEXT
+            flash_pill.bgcolor = PRIMARY if on else CARD
+            flash_pill.border = _border(PRIMARY if on else BORDER, 1.0)
+            if scan_status_txt is not None:
+                if camera_control is not None:
+                    scan_status_txt.value = "Flash ON • Auto-scanning" if on else "Auto-scanning QR..."
+                else:
+                    scan_status_txt.value = "Flash ON • Live Camera Ready" if on else "Point camera at any UPI QR"
+                scan_status_txt.color = PRIMARY if (on or camera_control is not None) else MUTED
 
         async def toggle_flash(e):
-            state["flash_on"] = not state["flash_on"]
-            if camera_control is not None and fc_mod is not None:
-                try:
-                    mode = fc_mod.FlashMode.TORCH if state["flash_on"] else fc_mod.FlashMode.OFF
+            if cam_state["toggling_flash"]:
+                return
+            cam_state["toggling_flash"] = True
+            target_on = not state["flash_on"]
+            try:
+                if camera_control is not None and fc_mod is not None and cam_state["initialized"]:
+                    mode = fc_mod.FlashMode.TORCH if target_on else fc_mod.FlashMode.OFF
                     await camera_control.set_flash_mode(mode)
-                except Exception:
-                    pass
-            render_step()
+                state["flash_on"] = target_on
+                _sync_flash_pill()
+                if page is not None:
+                    page.update()
+            except Exception:
+                _notify(page, "Flash toggle unavailable on this camera.", WARN)
+            finally:
+                cam_state["toggling_flash"] = False
+
+        flash_pill = ft.Container(
+            content=ft.Row(
+                [flash_icon, flash_label],
+                spacing=5,
+                alignment=ft.MainAxisAlignment.CENTER,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            height=36,
+            padding=_pad(10, 0, 10, 0),
+            bgcolor=CARD,
+            border=_border(BORDER, 1.0),
+            border_radius=10,
+            on_click=toggle_flash,
+            expand=True,
+            alignment=_center_align(),
+        )
+        scan_refs["flash_pill"] = flash_pill
+
+        upi_icon = ft.Icon(ft.Icons.KEYBOARD, size=15, color=PRIMARY)
+        upi_label = ft.Text("UPI ID", size=11, weight=ft.FontWeight.W_600, color=TEXT, no_wrap=True)
+        scan_refs["upi_icon"] = upi_icon
+        scan_refs["upi_label"] = upi_label
 
         def toggle_manual(e):
-            state["show_manual"] = not state["show_manual"]
-            render_step()
+            new_show = not state["show_manual"]
+            _sync_manual_panel_ui(new_show)
+            if not new_show:
+                _set_manual_error("")
+            elif page is not None:
+                page.update()
+
+        upi_pill = ft.Container(
+            content=ft.Row(
+                [upi_icon, upi_label],
+                spacing=5,
+                alignment=ft.MainAxisAlignment.CENTER,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            height=36,
+            padding=_pad(10, 0, 10, 0),
+            bgcolor=CARD,
+            border=_border(BORDER, 1.0),
+            border_radius=10,
+            on_click=toggle_manual,
+            expand=True,
+            alignment=_center_align(),
+        )
+        scan_refs["upi_pill"] = upi_pill
 
         async def on_gallery_qr(e):
             if page is None:
@@ -463,65 +865,76 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             except Exception as exc:
                 _notify(page, f"Gallery picker error: {exc}", DANGER)
 
-        floating_controls = ft.Row(
-            [
-                _action_pill(
-                    ft.Icons.FLASHLIGHT_ON if state["flash_on"] else ft.Icons.FLASHLIGHT_OFF,
-                    "Flash",
-                    toggle_flash,
-                    active=state["flash_on"],
-                ),
-                _action_pill(ft.Icons.PHOTO_LIBRARY_OUTLINED, "Gallery", on_gallery_qr),
-                _action_pill(ft.Icons.KEYBOARD, "UPI ID", toggle_manual, active=state["show_manual"]),
-            ],
-            spacing=8,
+        gallery_pill = ft.Container(
+            content=ft.Row(
+                [
+                    ft.Icon(ft.Icons.PHOTO_LIBRARY_OUTLINED, size=15, color=PRIMARY),
+                    ft.Text("Gallery", size=11, weight=ft.FontWeight.W_600, color=TEXT, no_wrap=True),
+                ],
+                spacing=5,
+                alignment=ft.MainAxisAlignment.CENTER,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            height=36,
+            padding=_pad(10, 0, 10, 0),
+            bgcolor=CARD,
+            border=_border(BORDER, 1.0),
+            border_radius=10,
+            on_click=on_gallery_qr,
+            expand=True,
+            alignment=_center_align(),
         )
+
+        floating_controls = ft.Row([flash_pill, gallery_pill, upi_pill], spacing=8)
 
         card_items = [viewfinder_frame]
         if camera_control is not None:
             card_items.append(
-                _primary_btn(
-                    "Capture & Scan QR",
-                    _capture_and_decode_camera,
-                    icon=ft.Icons.CAMERA_ALT_OUTLINED,
-                    height=40,
-                    expand=False,
+                ft.Text(
+                    "Auto-scans automatically • Tap frame to scan now",
+                    size=10,
+                    color=MUTED,
+                    text_align=ft.TextAlign.CENTER,
                 )
             )
         card_items.append(floating_controls)
 
         viewfinder_card = ft.Container(
-            expand=not state["sheet_expanded"],
+            expand=True,
             bgcolor=CARD,
             border=_border(BORDER, 1.0),
             border_radius=16,
             alignment=_center_align(),
-            padding=_pad(14, 14, 14, 14),
+            padding=_pad(12, 12, 12, 12),
             content=ft.Column(
                 card_items,
-                spacing=10,
+                spacing=8,
                 alignment=ft.MainAxisAlignment.CENTER,
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
             ),
         )
+        scan_refs["viewfinder_card"] = viewfinder_card
 
-        manual_panel = (
-            ft.Container(
-                padding=_pad(12, 10, 12, 10),
-                bgcolor=CARD,
-                border=_border(ACCENT, 1.0),
-                border_radius=12,
-                content=ft.Column(
-                    [
-                        manual_tf,
-                        _primary_btn("Verify & Continue", lambda e: _enter_verify_from_qr(manual_tf.value), height=42),
-                    ],
-                    spacing=8,
-                ),
-            )
-            if state["show_manual"]
-            else ft.Container()
+        manual_panel = ft.Container(
+            visible=False,
+            padding=_pad(12, 10, 12, 10),
+            bgcolor=CARD,
+            border=_border(PRIMARY, 1.0),
+            border_radius=12,
+            content=ft.Column(
+                [
+                    manual_tf,
+                    manual_err_txt,
+                    _primary_btn(
+                        "Verify & Continue",
+                        lambda e: _enter_verify_from_qr(manual_tf.value, from_manual=True),
+                        height=42,
+                    ),
+                ],
+                spacing=6,
+            ),
         )
+        scan_refs["manual_panel"] = manual_panel
 
         # --- Expandable Bottom Sheet: Saved Payees (1-Tap Repeat Pay) ---
         payees = _fetch_saved_payees()
@@ -538,11 +951,11 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                             ft.Container(
                                 width=42,
                                 height=42,
-                                bgcolor=SECONDARY,
-                                border=_border(BORDER, 1.0),
+                                bgcolor=BG,
+                                border=_border(PRIMARY, 1.0),
                                 border_radius=21,
                                 alignment=_center_align(),
-                                content=ft.Text(p_name[:1].upper(), size=15, weight=ft.FontWeight.BOLD, color=TEXT),
+                                content=ft.Text(p_name[:1].upper(), size=15, weight=ft.FontWeight.BOLD, color=PRIMARY),
                             ),
                             ft.Text(short_name, size=10, color=TEXT, text_align=ft.TextAlign.CENTER, max_lines=1),
                         ],
@@ -552,16 +965,25 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                 )
             )
 
+        sheet_toggle_txt = ft.Text("Expand", size=10, color=PRIMARY, weight=ft.FontWeight.W_600)
+        scan_refs["sheet_toggle_txt"] = sheet_toggle_txt
+
         def toggle_sheet(e):
             state["sheet_expanded"] = not state["sheet_expanded"]
-            render_step()
+            exp = state["sheet_expanded"]
+            sheet_toggle_txt.value = "Collapse" if exp else "Expand"
+            _sync_viewfinder_size()
+            viewfinder_card.expand = not exp
+            bottom_sheet.expand = exp
+            if page is not None:
+                page.update()
 
         bottom_sheet = ft.Container(
             padding=_pad(12, 8, 12, 10),
             bgcolor=CARD,
             border=_border(BORDER, 1.0),
             border_radius=16,
-            expand=state["sheet_expanded"],
+            expand=False,
             content=ft.Column(
                 [
                     ft.Container(
@@ -572,15 +994,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                     ft.Row(
                         [
                             ft.Text("Saved Payees & Merchants", size=12, weight=ft.FontWeight.BOLD, color=TEXT, expand=True),
-                            ft.Container(
-                                content=ft.Text(
-                                    "Collapse" if state["sheet_expanded"] else "Expand",
-                                    size=10,
-                                    color=PRIMARY,
-                                    weight=ft.FontWeight.W_600,
-                                ),
-                                on_click=toggle_sheet,
-                            ),
+                            ft.Container(content=sheet_toggle_txt, on_click=toggle_sheet),
                         ],
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
@@ -589,6 +1003,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                 spacing=8,
             ),
         )
+        scan_refs["bottom_sheet"] = bottom_sheet
 
         return ft.Column(
             [
@@ -678,7 +1093,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             color=TEXT,
             bgcolor="transparent",
             border_color="transparent",
-            focused_border_color=ACCENT,
+            focused_border_color=PRIMARY,
             cursor_color=PRIMARY,
             keyboard_type=getattr(ft.KeyboardType, "NUMBER", None),
             on_change=_on_amount_change,
@@ -693,7 +1108,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             color=TEXT,
             bgcolor=CARD,
             border_color=BORDER,
-            focused_border_color=ACCENT,
+            focused_border_color=PRIMARY,
             border_radius=10,
             on_change=lambda e: state.__setitem__("note", e.control.value or ""),
         )
@@ -719,6 +1134,9 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             try:
                 flow = initiate_upi_intent_flow(state["raw_qr"], amt_val)
                 launch_upi_intent(flow["intent_uri"], page=page)
+            except ValueError as exc:
+                _notify(page, str(exc) or "Invalid UPI payment details.", DANGER)
+                return
             except Exception as exc:
                 _notify(page, f"Could not launch UPI intent: {exc}", DANGER)
                 return
@@ -747,10 +1165,11 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                     ft.Container(
                         width=40,
                         height=40,
-                        bgcolor=SECONDARY,
+                        bgcolor=BG,
+                        border=_border(PRIMARY, 1.0),
                         border_radius=20,
                         alignment=_center_align(),
-                        content=ft.Text(name[:1].upper() if name else "M", size=15, weight=ft.FontWeight.BOLD, color=TEXT),
+                        content=ft.Text(name[:1].upper() if name else "M", size=15, weight=ft.FontWeight.BOLD, color=PRIMARY),
                     ),
                     ft.Column(
                         [
@@ -776,8 +1195,9 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                         expand=True,
                     ),
                     ft.Container(
-                        content=ft.Text(cat_name, size=10, weight=ft.FontWeight.W_600, color=TEXT, no_wrap=True),
-                        bgcolor=SECONDARY,
+                        content=ft.Text(cat_name, size=10, weight=ft.FontWeight.W_600, color=PRIMARY, no_wrap=True),
+                        bgcolor=BG,
+                        border=_border(BORDER, 1.0),
                         padding=_pad(8, 4, 8, 4),
                         border_radius=8,
                     ),
@@ -875,8 +1295,27 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             expand=True,
         )
 
+    # Mount Step 1 once inside a persistent wrapper so toggling Step 1 <-> Step 2
+    # or Flash/Manual/Sheet NEVER tears down the native Android Camera texture
+    scan_step_container = ft.Container(content=_build_scan_step_once(), expand=True, visible=True)
+    verify_step_container = ft.Container(expand=True, visible=False)
+    scan_refs["scan_step_root"] = scan_step_container
+    scan_refs["verify_step_holder"] = verify_step_container
+
+    root_holder.content = ft.Column(
+        [scan_step_container, verify_step_container],
+        spacing=0,
+        expand=True,
+    )
+
     def render_step() -> None:
-        root_holder.content = _build_scan_step() if state["step"] == "SCAN" else _build_verify_step()
+        is_scan = state["step"] == "SCAN"
+        scan_step_container.visible = is_scan
+        verify_step_container.visible = not is_scan
+        if not is_scan:
+            verify_step_container.content = _build_verify_step()
+        else:
+            verify_step_container.content = None
         if page is not None:
             page.update()
 
@@ -899,6 +1338,16 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
 if __name__ == "__main__":
     ensure_db_ready()
 
+    # 1. Verify strict VPA validation (P0: bad@x, a..b@upi, bad, sas must fail cleanly with zero @oksbi auto-append)
+    for bad_vpa in ("", "bad", "sas", "bad@x", "a..b@upi", "user@@upi", "a@b", "bad vpa@upi"):
+        ok, err = _validate_vpa_strict(bad_vpa)
+        assert not ok and bool(err), f"Invalid VPA '{bad_vpa}' should be rejected!"
+
+    for good_vpa in ("chaipoint@icici", "sumit-404@jio", "dmrc.metro@axis", "9876543210@ybl"):
+        ok, err = _validate_vpa_strict(good_vpa)
+        assert ok and not err, f"Valid VPA '{good_vpa}' was rejected: {err}"
+
+    # 2. Verify signed UPI 2.0 URI preservation
     sample_qr = TEST_QR_PRESETS[0][1]
     parsed = parse_upi_uri(sample_qr)
     assert parsed.get("pa") == "chaipoint@icici", f"parse_upi_uri failed: {parsed}"
@@ -907,7 +1356,14 @@ if __name__ == "__main__":
     assert "mc=5411" in built_uri and "sign=MEYCIQC3x..." in built_uri, "Signed QR params must be preserved!"
     assert "am=250.00" in built_uri and "cu=INR" in built_uri, "Amount and INR currency must be injected!"
 
+    # 3. Verify Flet control build + real Saved Payees from SQLite
+    payees = _fetch_saved_payees()
+    assert len(payees) > 0, "Expected non-empty saved payees from seeded SQLite DB!"
+
     scanner_ctrl = build_scanner_view(None)
     assert isinstance(scanner_ctrl, ft.Control), "build_scanner_view must return an ft.Control!"
 
-    print(f"[PASS] M1-C2 Scanner & Verify View Verified! Signed URI={built_uri}")
+    print(
+        f"[PASS] M1-C3 Scanner & Verify View Verified! "
+        f"Saved Payees={len(payees)} | Signed URI={built_uri}"
+    )
