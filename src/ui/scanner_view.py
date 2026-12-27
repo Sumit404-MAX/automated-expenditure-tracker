@@ -2,7 +2,8 @@
 src/ui/scanner_view.py
 Saurabh Yadav (Frontend UI - M1 Cycle 3 Stabilization: #84)
 - [P0] Strict VPA validation (no uncaught ValueError on bad@x / a..b@upi, zero silent @oksbi auto-append) + clean inline error
-- [P1] Real-time QR auto-scan with aspect-ratio-correct 3:4 portrait preview, Flash blackout fix (in-place updates without detaching Camera), & multi-pass dark-theme/real QR decode
+- [P1] Real-time QR auto-scan with aspect-ratio-correct 3:4 portrait preview (handles flet_camera take_picture() -> bytes directly),
+       Flash blackout fix (in-place updates without detaching Camera), & multi-pass dark-theme/real QR decode with quiet-zone padding
 Locked Moodboard Palette:
 - BG #010a07 | Card #0D1915 | Border #1E332B | Text #e1fbf0
 - Primary #7decba | Secondary #143d88 | Accent #3521de
@@ -10,6 +11,7 @@ Locked Moodboard Palette:
 
 import asyncio
 import inspect
+import io
 import os
 import re
 import sqlite3
@@ -235,94 +237,121 @@ def _fetch_saved_payees(db_path: str = DB_FILE, limit: int = 8) -> list:
     return [{"vpa": r[0], "name": r[1] or r[0]} for r in rows]
 
 
-def _decode_qr_from_image(file_path: str) -> str:
+def _decode_qr_source(source) -> tuple[str, str]:
     """
-    Multi-pass QR decoder supporting real camera captures (PhonePe/GPay standees)
-    and dark-theme gallery QR PNGs (e.g. SBI dark-mode QR) without numpy/cv2.
+    Multi-pass QR decoder supporting BOTH:
+    - Raw image bytes (returned by flet_camera.Camera.take_picture() on Android/iOS)
+    - Local file paths (returned by FilePicker Gallery upload)
+    Handles EXIF rotation, RGBA transparency, dark-theme inverted QRs (e.g. SBI dark PNG),
+    quiet-zone white padding (required by ZBar), binary thresholding, and center-cropping.
+    Returns (decoded_text, diagnostic_error_if_failed).
     """
-    if not file_path or not os.path.exists(file_path):
-        return ""
+    if not source:
+        return "", "Empty image source"
 
+    is_bytes = isinstance(source, (bytes, bytearray, memoryview))
+    file_path = "" if is_bytes else str(source)
+    if not is_bytes and not os.path.exists(file_path):
+        return "", "Image file path not accessible"
+
+    # Pass 0: Try optional backend decoder hook if exposed
     live_decoder = _try_import("src.backend.upi_bridge", "decode_qr_image")
 
     def _try_live(path: str) -> str:
-        if not callable(live_decoder):
+        if not callable(live_decoder) or not path:
             return ""
         try:
-            res = str(live_decoder(path) or "").strip()
-            return res
+            return str(live_decoder(path) or "").strip()
         except Exception:
             return ""
 
-    # Pass 0: Try backend decoder directly on original file
-    direct = _try_live(file_path)
-    if direct:
-        return direct
+    if file_path:
+        direct = _try_live(file_path)
+        if direct:
+            return direct, ""
 
-    # Multi-pass Pillow preprocessing (pure Python + PIL, zero numpy/cv2)
+    # Import Pillow + pyzbar with explicit diagnostic reporting (no silent blind failures)
     try:
         from PIL import Image, ImageOps
-    except Exception:
-        return ""
+    except Exception as exc:
+        return "", f"Pillow missing in build ({type(exc).__name__})"
 
     try:
-        zbar_decode = None
+        from pyzbar.pyzbar import decode as zbar_decode
+        from pyzbar.pyzbar import ZBarSymbol
+    except Exception as exc:
+        return "", f"QR decoder missing in build ({type(exc).__name__}: {exc})"
+
+    def _zbar_read(img_obj) -> str:
         try:
-            from pyzbar.pyzbar import decode as zbar_decode
-        except Exception:
-            zbar_decode = None
-
-        def _zbar_read(img_obj) -> str:
-            if zbar_decode is None:
-                return ""
-            try:
+            hits = zbar_decode(img_obj, symbols=[ZBarSymbol.QRCODE])
+            if not hits:
                 hits = zbar_decode(img_obj)
-                for h in hits:
-                    txt = h.data.decode("utf-8", errors="ignore").strip()
-                    if txt:
-                        return txt
-            except Exception:
-                pass
-            return ""
+            for h in hits:
+                txt = h.data.decode("utf-8", errors="ignore").strip()
+                if txt:
+                    return txt
+        except Exception:
+            pass
+        return ""
 
-        with Image.open(file_path) as raw_img:
+    def _pad_white(gray_img):
+        # ZBar requires a quiet zone around finder patterns; dark-theme QRs often lack one
+        return ImageOps.expand(gray_img, border=40, fill=255)
+
+    try:
+        img_stream = io.BytesIO(bytes(source)) if is_bytes else file_path
+        with Image.open(img_stream) as raw_img:
             img = ImageOps.exif_transpose(raw_img)
-            # Resize huge phone camera photos for faster, more accurate QR detection
+
+            # Scale huge phone photos down for fast & reliable ZBar detection
             max_side = max(img.width, img.height)
-            if max_side > 1200:
-                scale = 1200.0 / float(max_side)
+            if max_side > 1100:
+                scale = 1100.0 / float(max_side)
                 img = img.resize((max(1, int(img.width * scale)), max(1, int(img.height * scale))))
 
-            gray = img.convert("L")
-            auto_gray = ImageOps.autocontrast(gray)
-            inv_gray = ImageOps.autocontrast(ImageOps.invert(gray))
+            # Handle RGBA/LA/Palette transparency safely (composite on both white & black)
+            gray_variants = []
+            if img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info):
+                rgba = img.convert("RGBA")
+                bg_white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                bg_black = Image.new("RGBA", rgba.size, (0, 0, 0, 255))
+                gray_variants.append(Image.alpha_composite(bg_white, rgba).convert("L"))
+                gray_variants.append(Image.alpha_composite(bg_black, rgba).convert("L"))
+            else:
+                gray_variants.append(img.convert("L"))
 
-            # Center 75% crop helps when live camera captures include busy surroundings
-            cw, ch = int(gray.width * 0.75), int(gray.height * 0.75)
-            cx, cy = (gray.width - cw) // 2, (gray.height - ch) // 2
-            center_gray = auto_gray.crop((cx, cy, cx + cw, cy + ch))
-            center_inv = inv_gray.crop((cx, cy, cx + cw, cy + ch))
+            # Build multi-pass candidate list (normal, inverted dark-theme, padded, center-crop, thresholded)
+            candidates = [img]
+            for g in gray_variants:
+                auto_g = ImageOps.autocontrast(g)
+                inv_g = ImageOps.autocontrast(ImageOps.invert(g))
 
-            candidates = [
-                img,
-                auto_gray,
-                inv_gray,  # Solves dark-theme SBI / GPay QR PNGs
-                center_gray,
-                center_inv,
-                auto_gray.point(lambda p: 255 if p > 128 else 0, mode="1"),
-                inv_gray.point(lambda p: 255 if p > 128 else 0, mode="1"),
-                auto_gray.point(lambda p: 255 if p > 165 else 0, mode="1"),
-            ]
+                candidates.append(_pad_white(auto_g))
+                candidates.append(_pad_white(inv_g))  # Solves dark-theme SBI / GPay QR PNGs
+
+                # Center 75% crop for live camera captures with surrounding clutter
+                cw, ch = max(1, int(g.width * 0.75)), max(1, int(g.height * 0.75))
+                cx, cy = (g.width - cw) // 2, (g.height - ch) // 2
+                center_g = auto_g.crop((cx, cy, cx + cw, cy + ch))
+                center_inv = inv_g.crop((cx, cy, cx + cw, cy + ch))
+                candidates.append(_pad_white(center_g))
+                candidates.append(_pad_white(center_inv))
+
+                # Binary threshold passes for glare / low-contrast printed & screen QRs
+                candidates.append(_pad_white(auto_g.point(lambda p: 255 if p > 128 else 0)))
+                candidates.append(_pad_white(inv_g.point(lambda p: 255 if p > 128 else 0)))
+                candidates.append(_pad_white(auto_g.point(lambda p: 255 if p > 165 else 0)))
+                candidates.append(_pad_white(inv_g.point(lambda p: 255 if p > 165 else 0)))
 
             for cand in candidates:
                 decoded = _zbar_read(cand)
                 if decoded:
-                    return decoded
+                    return decoded, ""
 
-            # If backend live_decoder is available (e.g. Android native decoder) but failed on raw dark QR,
-            # feed it the inverted + autocontrast & center-cropped preprocessed variants via temp PNG
-            if callable(live_decoder):
-                for variant in (inv_gray, auto_gray, center_gray, center_inv):
+            # If backend live_decoder exists, also try passing inverted padded PNG to it
+            if callable(live_decoder) and gray_variants:
+                for variant in (_pad_white(ImageOps.invert(gray_variants[0])), _pad_white(gray_variants[0])):
                     tmp_path = None
                     try:
                         with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
@@ -330,7 +359,7 @@ def _decode_qr_from_image(file_path: str) -> str:
                         variant.save(tmp_path, format="PNG")
                         decoded = _try_live(tmp_path)
                         if decoded:
-                            return decoded
+                            return decoded, ""
                     except Exception:
                         pass
                     finally:
@@ -339,10 +368,16 @@ def _decode_qr_from_image(file_path: str) -> str:
                                 os.remove(tmp_path)
                             except Exception:
                                 pass
-    except Exception:
-        pass
+    except Exception as exc:
+        return "", f"Image decode error ({type(exc).__name__})"
 
-    return ""
+    return "", ""
+
+
+def _decode_qr_from_image(source) -> str:
+    """Backward-compatible wrapper returning decoded QR string."""
+    decoded, _ = _decode_qr_source(source)
+    return decoded
 
 
 # ============================================================================
@@ -398,8 +433,8 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             return
         compact = state["sheet_expanded"] or state["show_manual"]
         # Preserve exact 3:4 portrait aspect ratio in both normal and compact sizes
-        vf.width = 135 if compact else 225
-        vf.height = 180 if compact else 300
+        vf.width = 135 if compact else 210
+        vf.height = 180 if compact else 280
 
     def _set_manual_error(msg: str) -> None:
         state["manual_error"] = msg
@@ -508,15 +543,20 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         files = getattr(e, "files", None) or []
         if not files:
             return
-        file_path = getattr(files[0], "path", None)
-        file_name = getattr(files[0], "name", "QR Image")
-        if not file_path:
-            _notify(page, f"Selected '{file_name}', but local file path was unavailable.", DANGER)
+        first = files[0]
+        file_bytes = getattr(first, "bytes", None)
+        file_path = getattr(first, "path", None)
+        file_name = getattr(first, "name", "QR Image")
+        source = file_bytes if file_bytes else file_path
+        if not source:
+            _notify(page, f"Selected '{file_name}', but image data was unavailable.", DANGER)
             return
 
-        decoded_uri = _decode_qr_from_image(file_path)
+        decoded_uri, diag_err = _decode_qr_source(source)
         if decoded_uri:
             _enter_verify_from_qr(decoded_uri)
+        elif diag_err:
+            _notify(page, f"QR scan issue ({file_name}): {diag_err}", DANGER)
         else:
             _notify(
                 page,
@@ -574,21 +614,35 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         if cam_state["capturing"] or cam_state["toggling_flash"]:
             return False
         cam_state["capturing"] = True
-        pic_path = ""
+        pic_path_to_clean = ""
         try:
             pic = await camera_control.take_picture()
-            pic_path = str(getattr(pic, "path", pic) or "")
-            if not pic_path:
+            if pic is None:
                 return False
-            decoded_uri = await asyncio.to_thread(_decode_qr_from_image, pic_path)
+
+            # flet_camera.Camera.take_picture() returns encoded image bytes on Flet 1.0+
+            if isinstance(pic, (bytes, bytearray, memoryview)):
+                source = bytes(pic)
+            elif getattr(pic, "bytes", None):
+                source = bytes(pic.bytes)
+            else:
+                pic_path_to_clean = str(getattr(pic, "path", pic) or "")
+                source = pic_path_to_clean
+
+            if not source:
+                return False
+
+            decoded_uri, diag_err = await asyncio.to_thread(_decode_qr_source, source)
             if decoded_uri and state["step"] == "SCAN":
-                # Accept UPI URIs or valid VPAs decoded from QR
                 if "upi://" in decoded_uri.lower() or "@" in decoded_uri:
                     return _enter_verify_from_qr(decoded_uri)
                 elif manual_trigger:
                     _notify(page, "QR detected, but it is not a UPI payment QR.", WARN)
             elif manual_trigger:
-                _notify(page, "No UPI QR detected. Align QR inside the emerald frame.", WARN)
+                if diag_err:
+                    _notify(page, f"Scanner diagnostic: {diag_err}", DANGER)
+                else:
+                    _notify(page, "No UPI QR detected. Align QR inside the emerald frame.", WARN)
             return False
         except Exception as exc:
             if manual_trigger:
@@ -596,9 +650,9 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             return False
         finally:
             cam_state["capturing"] = False
-            if pic_path:
+            if pic_path_to_clean and os.path.exists(pic_path_to_clean):
                 try:
-                    os.remove(pic_path)
+                    os.remove(pic_path_to_clean)
                 except Exception:
                     pass
 
@@ -735,13 +789,14 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             ),
         )
 
-        # Aspect-ratio-correct 3:4 portrait camera preview with non-destructive Stack overlay
+        # Aspect-ratio-correct 3:4 portrait camera preview with centered Stack overlay
         viewfinder_content = (
             ft.Stack(
                 [
-                    camera_control,
+                    ft.Container(content=camera_control, alignment=_center_align(), expand=True),
                     brackets_overlay,
                 ],
+                alignment=_center_align(),
                 expand=True,
             )
             if camera_control is not None
@@ -750,13 +805,14 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
 
         clip_hard = getattr(ft.ClipBehavior, "HARD_EDGE", None)
         viewfinder_frame = ft.Container(
-            width=225,
-            height=300,  # Exact 3:4 portrait aspect ratio (no stretching)
+            width=210,
+            height=280,  # Exact 3:4 portrait aspect ratio (no stretching)
             bgcolor=BG,
             border=_border(BORDER, 1.0),
             border_radius=16,
             clip_behavior=clip_hard,
             padding=_pad(0, 0, 0, 0),
+            alignment=_center_align(),
             on_click=_capture_and_decode_camera if camera_control is not None else None,
             content=viewfinder_content,
         )
