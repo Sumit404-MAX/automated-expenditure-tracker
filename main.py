@@ -112,6 +112,96 @@ def safe_outlined_btn(label: str, on_click, border_color: str = "#475569", text_
     )
 
 # ============================================================================
+# 1B. ANDROID 13 HARDWARE BACK NAVIGATION STACK (Issue #86 / Epic #83)
+# ============================================================================
+ROUTE_HOME = "/"
+ROUTE_SCAN = "/scan"
+ROUTE_VERIFY = "/verify"
+ROUTE_ANALYTICS = "/analytics"
+
+TAB_TO_ROUTE = {
+    0: ROUTE_HOME,
+    1: ROUTE_SCAN,
+    2: ROUTE_ANALYTICS,
+}
+
+ROUTE_TO_TAB = {
+    ROUTE_HOME: 0,
+    ROUTE_SCAN: 1,
+    ROUTE_VERIFY: 1,
+    ROUTE_ANALYTICS: 2,
+}
+
+
+class NavigationStack:
+    """Pure-Python route stack backing Flet's page.views for Android 13 Back navigation.
+
+    Guarantees:
+    - Root is always '/' (Home), so len(page.views) == 1 on Home lets Android exit cleanly.
+    - Pushing Scan -> Verify -> Analytics builds ['/', '/scan', '/verify', '/analytics'].
+    - Repeated hardware Back pops strictly in reverse: Analytics -> Verify -> Scan -> Home.
+    - Returning directly to Home resets the stack to ['/'] so no stale Back loops occur.
+    """
+
+    def __init__(self):
+        self.routes: list[str] = [ROUTE_HOME]
+
+    @property
+    def current(self) -> str:
+        return self.routes[-1]
+
+    @property
+    def can_pop(self) -> bool:
+        return len(self.routes) > 1
+
+    def tab_index(self, route: str = None) -> int:
+        return ROUTE_TO_TAB.get(route or self.current, 0)
+
+    def navigate_tab(self, tab_idx: int) -> str:
+        target = TAB_TO_ROUTE.get(int(tab_idx), ROUTE_HOME)
+        if target == ROUTE_HOME:
+            self.routes = [ROUTE_HOME]
+            return ROUTE_HOME
+        if target == ROUTE_SCAN and self.current == ROUTE_VERIFY:
+            return ROUTE_VERIFY
+        if self.current == target:
+            return target
+        if target in self.routes:
+            idx = self.routes.index(target)
+            self.routes = self.routes[: idx + 1]
+            return self.current
+        self.routes.append(target)
+        return target
+
+    def enter_verify(self) -> str:
+        if self.current == ROUTE_VERIFY:
+            return ROUTE_VERIFY
+        if ROUTE_SCAN not in self.routes:
+            self.routes.append(ROUTE_SCAN)
+        else:
+            idx = self.routes.index(ROUTE_SCAN)
+            self.routes = self.routes[: idx + 1]
+        self.routes.append(ROUTE_VERIFY)
+        return ROUTE_VERIFY
+
+    def exit_verify(self) -> str:
+        if self.current == ROUTE_VERIFY:
+            self.routes.pop()
+        elif ROUTE_VERIFY in self.routes:
+            idx = self.routes.index(ROUTE_VERIFY)
+            self.routes = self.routes[:idx]
+            if not self.routes:
+                self.routes = [ROUTE_HOME]
+        return self.current
+
+    def pop(self) -> tuple[str | None, str]:
+        if len(self.routes) <= 1:
+            return None, ROUTE_HOME
+        popped = self.routes.pop()
+        return popped, self.current
+
+
+# ============================================================================
 # 2. PRE-PR CLI GATEKEEPER AUDIT (`python main.py --check-integration`)
 # ============================================================================
 def run_cli_integration_audit() -> int:
@@ -138,6 +228,27 @@ def run_cli_integration_audit() -> int:
         for f in info["files"]:
             print(f"     • {f['path'].ljust(28)} [{f['task'].ljust(13)}] -> {f['status_label']}")
 
+    # 4. Android 13 Back-Button Navigation Stack Audit (Issue #86)
+    ns = NavigationStack()
+    assert ns.routes == [ROUTE_HOME] and not ns.can_pop, "Root Home stack invariant failed"
+    ns.navigate_tab(1)
+    ns.enter_verify()
+    ns.navigate_tab(2)
+    assert ns.routes == [ROUTE_HOME, ROUTE_SCAN, ROUTE_VERIFY, ROUTE_ANALYTICS], f"Unexpected stack: {ns.routes}"
+    popped_1, top_1 = ns.pop()
+    popped_2, top_2 = ns.pop()
+    popped_3, top_3 = ns.pop()
+    popped_4, top_4 = ns.pop()
+    assert (popped_1, top_1) == (ROUTE_ANALYTICS, ROUTE_VERIFY), "Analytics -> Verify pop failed"
+    assert (popped_2, top_2) == (ROUTE_VERIFY, ROUTE_SCAN), "Verify -> Scan pop failed"
+    assert (popped_3, top_3) == (ROUTE_SCAN, ROUTE_HOME), "Scan -> Home pop failed"
+    assert (popped_4, top_4) == (None, ROUTE_HOME) and not ns.can_pop, "Home clean-exit invariant failed"
+    ns.navigate_tab(1)
+    ns.navigate_tab(2)
+    ns.navigate_tab(0)
+    assert ns.routes == [ROUTE_HOME], "Home tab reset invariant failed"
+    print("\n[PASS] 4. Android 13 Back-Stack Audit: Analytics -> Verify -> Scan -> Home verified.")
+
     print("=" * 72)
     print(" [GATEKEEPER RESULT]: ALL ARCHITECTURAL & CONTRACT CHECKS PASSED")
     print("=" * 72)
@@ -160,9 +271,11 @@ def launch_flet_app(page: ft.Page):
     page.padding = 0
 
     ensure_db_ready()
+    nav_stack = NavigationStack()
     active_tab = [0]
-    tab_history = [0]
     selected_upi_app = ["GPay"]
+    scanner_state = {"ctrl": None, "back_to_scan": None, "building": False, "pending_verify": None}
+    view_entries: dict[str, dict] = {}
     from src.db.seed_mock_data import DB_FILE as ACTIVE_DB_FILE
     body_container = ft.Container(expand=True)
     dev_drawer_body = ft.Column(spacing=10, scroll=ft.ScrollMode.AUTO)
@@ -170,29 +283,6 @@ def launch_flet_app(page: ft.Page):
     def notify(msg: str, color: str = "#0D1915"):
         page.overlay.append(ft.SnackBar(content=ft.Text(msg, color="#e1fbf0", size=12), bgcolor=color, open=True))
         page.update()
-
-    def switch_tab(idx: int, record_history: bool = True):
-        if record_history and active_tab[0] != idx:
-            if not tab_history or tab_history[-1] != active_tab[0]:
-                tab_history.append(active_tab[0])
-            if len(tab_history) > 10:
-                del tab_history[:-10]
-        active_tab[0] = idx
-        nav.selected_index = idx
-        render_active_tab()
-
-    def handle_android_back(e=None) -> bool:
-        if tab_history:
-            prev_idx = tab_history.pop()
-            if prev_idx != active_tab[0]:
-                switch_tab(prev_idx, record_history=False)
-                return True
-        if active_tab[0] != 0:
-            switch_tab(0, record_history=False)
-            return True
-        return False
-
-    setattr(page, "_exptracker_go_back", handle_android_back)
 
     # --- OPTION 2: FILE-BY-FILE MODULE INSPECTOR POPUP ---
     def open_member_inspector_popup(member_key: str):
@@ -334,7 +424,25 @@ def launch_flet_app(page: ft.Page):
     )
     page.end_drawer = dev_drawer
 
+    def _attach_drawer_to_top_view():
+        if not page.views:
+            return None
+        top_v = page.views[-1]
+        for entry in view_entries.values():
+            v = entry["view"]
+            if v is not top_v and getattr(v, "end_drawer", None) is dev_drawer:
+                v.end_drawer = None
+        top_v.end_drawer = dev_drawer
+        return top_v
+
     async def close_dev_drawer(e=None):
+        top_v = page.views[-1] if page.views else None
+        if top_v is not None and hasattr(top_v, "close_end_drawer"):
+            try:
+                await top_v.close_end_drawer()
+                return
+            except Exception:
+                pass
         if hasattr(page, "close_end_drawer"):
             try:
                 await page.close_end_drawer()
@@ -352,7 +460,14 @@ def launch_flet_app(page: ft.Page):
 
     async def open_dev_drawer(e=None):
         dev_drawer_body.controls = build_dev_drawer_contents()
+        top_v = _attach_drawer_to_top_view()
         page.update()
+        if top_v is not None and hasattr(top_v, "show_end_drawer"):
+            try:
+                await top_v.show_end_drawer()
+                return
+            except Exception:
+                pass
         if hasattr(page, "show_end_drawer"):
             await page.show_end_drawer()
         elif hasattr(page, "open"):
@@ -665,43 +780,233 @@ def launch_flet_app(page: ft.Page):
             )
         return ft.ListView(controls=rows, spacing=9, padding=pad(all_val=14))
 
-    back_btn = ft.IconButton(
-        icon=ft.Icons.ARROW_BACK,
-        icon_color="#e1fbf0",
-        icon_size=18,
-        tooltip="Back",
-        visible=False,
-        on_click=lambda e: handle_android_back(e),
-    )
+    def _make_nav_bar(selected_idx: int) -> ft.NavigationBar:
+        return ft.NavigationBar(
+            selected_index=selected_idx,
+            bgcolor="#0D1915",
+            on_change=lambda e: switch_tab(e.control.selected_index),
+            destinations=[
+                ft.NavigationBarDestination(icon=ft.Icons.ACCOUNT_BALANCE_WALLET, label="Home"),
+                ft.NavigationBarDestination(icon=ft.Icons.QR_CODE_SCANNER, label="Scan & Pay"),
+                ft.NavigationBarDestination(icon=ft.Icons.PIE_CHART, label="Analytics"),
+            ],
+        )
 
-    def render_active_tab():
+    def _make_top_bar(show_back: bool) -> ft.Container:
+        back_icon = ft.IconButton(
+            icon=ft.Icons.ARROW_BACK,
+            icon_color="#e1fbf0",
+            icon_size=18,
+            tooltip="Back",
+            visible=show_back,
+            on_click=lambda e: handle_android_back(e),
+        )
+        return ft.Container(
+            content=ft.Row([
+                ft.Row([back_icon, ft.Text("ExpTracker", size=18, weight=ft.FontWeight.BOLD, color="#e1fbf0")], spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                ft.IconButton(
+                    icon=ft.Icons.TUNE,
+                    icon_color="#7FA396",
+                    icon_size=18,
+                    tooltip="Dev Drawer",
+                    on_click=open_dev_drawer,
+                ),
+            ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            padding=pad(l=12, r=8, t=6, b=6),
+            bgcolor="#010a07",
+            border=border_bottom("#1E332B", 1.0),
+        )
+
+    def _ensure_view_entry(route: str) -> dict:
+        if route in view_entries:
+            return view_entries[route]
+        tab_idx = nav_stack.tab_index(route)
+        v_body = ft.Container(expand=True)
+        v_nav = _make_nav_bar(tab_idx)
+        v_top = _make_top_bar(show_back=(route != ROUTE_HOME))
+        v_safe = ft.SafeArea(
+            content=ft.Column([v_top, v_body, v_nav], expand=True, spacing=0),
+            expand=True,
+        )
+        v = ft.View(
+            route=route,
+            bgcolor="#010a07",
+            padding=0,
+            controls=[v_safe],
+        )
+        entry = {"view": v, "body": v_body, "nav": v_nav}
+        view_entries[route] = entry
+        return entry
+
+    def _mount_scanner_to(target_route: str) -> None:
+        ctrl = scanner_state["ctrl"]
+        if ctrl is None:
+            return
+        for r in (ROUTE_SCAN, ROUTE_VERIFY):
+            if r != target_route and r in view_entries and view_entries[r]["body"].content is ctrl:
+                view_entries[r]["body"].content = None
+        target_entry = _ensure_view_entry(target_route)
+        target_entry["body"].content = ctrl
+
+    def _sync_page_views() -> None:
+        desired_views = [_ensure_view_entry(r)["view"] for r in nav_stack.routes]
+        common = 0
+        while common < len(page.views) and common < len(desired_views) and page.views[common] is desired_views[common]:
+            common += 1
+        while len(page.views) > common:
+            page.views.pop()
+        for v in desired_views[common:]:
+            page.views.append(v)
+        cur_tab = nav_stack.tab_index()
+        active_tab[0] = cur_tab
+        nav.selected_index = cur_tab
+        for r in nav_stack.routes:
+            if r in view_entries:
+                view_entries[r]["nav"].selected_index = cur_tab
+        _attach_drawer_to_top_view()
+        try:
+            if page.route != nav_stack.current:
+                page.route = nav_stack.current
+        except Exception:
+            pass
+
+    def _render_route_content(route: str) -> None:
         dev_drawer_body.controls = build_dev_drawer_contents()
-        summary = get_dashboard_summary()
-        idx = active_tab[0]
-        back_btn.visible = idx != 0
-        if idx == 0:
+        if route == ROUTE_HOME:
+            summary = get_dashboard_summary()
             live_home = _try_import("src.ui.home_view", "build_home_view")
             body_container.content = live_home(page, summary) if live_home else fallback_home(summary)
-        elif idx == 1:
-            live_scan = _try_import("src.ui.scanner_view", "build_scanner_view")
-            body_container.content = live_scan(page) if live_scan else fallback_scanner()
-        else:
+        elif route == ROUTE_SCAN:
+            if scanner_state["ctrl"] is None:
+                live_scan = _try_import("src.ui.scanner_view", "build_scanner_view")
+                scanner_state["building"] = True
+                scanner_state["pending_verify"] = None
+                try:
+                    ctrl = live_scan(page) if live_scan else fallback_scanner()
+                finally:
+                    scanner_state["building"] = False
+                scanner_state["ctrl"] = ctrl
+                if scanner_state["pending_verify"] is not None:
+                    cb = scanner_state["pending_verify"]
+                    scanner_state["pending_verify"] = None
+                    scanner_state["back_to_scan"] = cb
+                    nav_stack.enter_verify()
+                    _mount_scanner_to(ROUTE_VERIFY)
+                else:
+                    _mount_scanner_to(ROUTE_SCAN)
+            else:
+                _mount_scanner_to(ROUTE_SCAN)
+        elif route == ROUTE_VERIFY:
+            if scanner_state["ctrl"] is None:
+                _render_route_content(ROUTE_SCAN)
+            else:
+                _mount_scanner_to(ROUTE_VERIFY)
+        elif route == ROUTE_ANALYTICS:
+            summary = get_dashboard_summary()
             live_dash = _try_import("src.ui.dashboard_view", "build_dashboard_view")
-            body_container.content = live_dash(page, summary) if live_dash else fallback_dashboard(summary)
+            entry = _ensure_view_entry(ROUTE_ANALYTICS)
+            entry["body"].content = live_dash(page, summary) if live_dash else fallback_dashboard(summary)
+
+    def render_active_tab():
+        _render_route_content(nav_stack.current)
+        _sync_page_views()
         page.update()
 
-    nav = ft.NavigationBar(
-        selected_index=0,
-        bgcolor="#0D1915",
-        on_change=lambda e: switch_tab(e.control.selected_index),
-        destinations=[
-            ft.NavigationBarDestination(icon=ft.Icons.ACCOUNT_BALANCE_WALLET, label="Home"),
-            ft.NavigationBarDestination(icon=ft.Icons.QR_CODE_SCANNER, label="Scan & Pay"),
-            ft.NavigationBarDestination(icon=ft.Icons.PIE_CHART, label="Analytics"),
-        ],
-    )
+    def switch_tab(idx: int, record_history: bool = True):
+        target_idx = int(idx)
+        prev_routes = list(nav_stack.routes)
+        has_prefill = target_idx == 1 and bool(getattr(page, "_prefill_scanner_vpa", None))
+        if has_prefill:
+            scanner_state["ctrl"] = None
+            scanner_state["back_to_scan"] = None
+            nav_stack.exit_verify()
+        new_route = nav_stack.navigate_tab(target_idx)
+        if new_route == ROUTE_HOME:
+            scanner_state["ctrl"] = None
+            scanner_state["back_to_scan"] = None
+            for r in (ROUTE_SCAN, ROUTE_VERIFY):
+                if r in view_entries:
+                    view_entries[r]["body"].content = None
+        elif new_route == ROUTE_SCAN and ROUTE_VERIFY in prev_routes and ROUTE_VERIFY not in nav_stack.routes and not has_prefill:
+            back_cb = scanner_state.get("back_to_scan")
+            if callable(back_cb):
+                try:
+                    back_cb(notify_shell=False)
+                except TypeError:
+                    back_cb()
+        _render_route_content(new_route)
+        _sync_page_views()
+        page.update()
 
-    # Wire Android Back-button / view-pop handler so Back returns to previous tab cleanly
+    def _handle_scanner_step(step: str, on_back_to_scan=None, control=None):
+        step_upper = str(step or "").upper()
+        if step_upper == "VERIFY":
+            if scanner_state["building"]:
+                scanner_state["pending_verify"] = on_back_to_scan
+                if control is not None:
+                    scanner_state["ctrl"] = control
+                return
+            if control is not None:
+                scanner_state["ctrl"] = control
+            if callable(on_back_to_scan):
+                scanner_state["back_to_scan"] = on_back_to_scan
+            nav_stack.enter_verify()
+            _mount_scanner_to(ROUTE_VERIFY)
+            _sync_page_views()
+            page.update()
+        elif step_upper == "SCAN":
+            if nav_stack.current == ROUTE_VERIFY:
+                nav_stack.exit_verify()
+                _mount_scanner_to(ROUTE_SCAN)
+                _sync_page_views()
+                page.update()
+
+    def handle_android_back(e=None) -> bool:
+        if e is None and getattr(dev_drawer, "open", False):
+            dev_drawer.open = False
+            page.update()
+            return True
+
+        popped, new_top = nav_stack.pop()
+        if popped is None:
+            return False
+
+        if popped == ROUTE_VERIFY and new_top == ROUTE_SCAN:
+            back_cb = scanner_state.get("back_to_scan")
+            if callable(back_cb):
+                try:
+                    back_cb(notify_shell=False)
+                except TypeError:
+                    back_cb()
+            _mount_scanner_to(ROUTE_SCAN)
+        elif new_top == ROUTE_HOME:
+            scanner_state["ctrl"] = None
+            scanner_state["back_to_scan"] = None
+            for r in (ROUTE_SCAN, ROUTE_VERIFY):
+                if r in view_entries:
+                    view_entries[r]["body"].content = None
+            _render_route_content(ROUTE_HOME)
+        elif new_top == ROUTE_VERIFY:
+            _mount_scanner_to(ROUTE_VERIFY)
+        elif new_top == ROUTE_SCAN:
+            if scanner_state["ctrl"] is None:
+                _render_route_content(ROUTE_SCAN)
+            else:
+                _mount_scanner_to(ROUTE_SCAN)
+        elif new_top == ROUTE_ANALYTICS:
+            _render_route_content(ROUTE_ANALYTICS)
+
+        _sync_page_views()
+        page.update()
+        return True
+
+    setattr(page, "_exptracker_go_back", handle_android_back)
+    setattr(page, "_exptracker_on_scanner_step", _handle_scanner_step)
+
+    nav = _make_nav_bar(0)
+    top_bar = _make_top_bar(show_back=False)
+
+    # Wire Android 13 Back-button / view-pop handler on real page.views stack
     try:
         page.on_view_pop = lambda e: handle_android_back(e)
     except Exception:
@@ -715,32 +1020,21 @@ def launch_flet_app(page: ft.Page):
         except Exception:
             pass
 
-    top_bar = ft.Container(
-        content=ft.Row([
-            ft.Row([back_btn, ft.Text("ExpTracker", size=18, weight=ft.FontWeight.BOLD, color="#e1fbf0")], spacing=2, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-            ft.IconButton(
-                icon=ft.Icons.TUNE,
-                icon_color="#7FA396",
-                icon_size=18,
-                tooltip="Dev Drawer",
-                on_click=open_dev_drawer,
-            ),
-        ], alignment=ft.MainAxisAlignment.SPACE_BETWEEN, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-        padding=pad(l=12, r=8, t=6, b=6),
-        bgcolor="#010a07",
-        border=border_bottom("#1E332B", 1.0),
+    root_safe_area = ft.SafeArea(
+        content=ft.Column([
+            top_bar,
+            body_container,
+            nav,
+        ], expand=True, spacing=0),
+        expand=True,
     )
-
-    page.add(
-        ft.SafeArea(
-            content=ft.Column([
-                top_bar,
-                body_container,
-                nav,
-            ], expand=True, spacing=0),
-            expand=True,
-        )
-    )
+    page.add(root_safe_area)
+    if page.views:
+        root_view = page.views[0]
+        root_view.route = ROUTE_HOME
+        root_view.bgcolor = "#010a07"
+        root_view.padding = 0
+        view_entries[ROUTE_HOME] = {"view": root_view, "body": body_container, "nav": nav}
     render_active_tab()
 
 if __name__ == "__main__":

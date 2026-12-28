@@ -537,6 +537,9 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         _sync_manual_panel_ui(False)
         state["step"] = "VERIFY"
         render_step()
+        hook = getattr(page, "_exptracker_on_scanner_step", None) if page is not None else None
+        if callable(hook):
+            hook("VERIFY", on_back_to_scan=_reset_to_scan, control=root_holder)
         return True
 
     def _on_gallery_file_picked(e):
@@ -1175,10 +1178,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         anomaly_banner.border_radius = 10
 
         def on_back(e):
-            if page is not None and hasattr(page, "_pending_category_override"):
-                setattr(page, "_pending_category_override", None)
-            state["step"] = "SCAN"
-            render_step()
+            _reset_to_scan(notify_shell=True)
 
         def on_pay_via_upi(e):
             amt_val = _parse_amt(amt_tf.value)
@@ -1363,6 +1363,16 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         spacing=0,
         expand=True,
     )
+
+    def _reset_to_scan(notify_shell: bool = True) -> None:
+        if page is not None and hasattr(page, "_pending_category_override"):
+            setattr(page, "_pending_category_override", None)
+        state["step"] = "SCAN"
+        render_step()
+        if notify_shell:
+            hook = getattr(page, "_exptracker_on_scanner_step", None) if page is not None else None
+            if callable(hook):
+                hook("SCAN")
 
     def render_step() -> None:
         is_scan = state["step"] == "SCAN"
