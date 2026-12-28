@@ -402,6 +402,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         "payee_vpa": "",
         "payee_name": "",
         "is_signed": False,
+        "psp_warning": "",
         "amount_str": "",
         "note": "",
         "selected_cat_id": 6,
@@ -530,6 +531,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
         state["payee_vpa"] = vpa
         state["payee_name"] = name
         state["is_signed"] = has_sig
+        state["psp_warning"] = str(parsed.get("psp_warning") or "").strip()
         state["amount_str"] = f"{am_val:.2f}" if am_val > 0 else ""
         state["note"] = ""
         state["selected_cat_id"] = int(tag_info.get("category_id", 6))
@@ -829,7 +831,7 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
 
         def _sync_flash_pill():
             on = state["flash_on"]
-            flash_icon.name = ft.Icons.FLASHLIGHT_ON if on else ft.Icons.FLASHLIGHT_OFF
+            flash_icon.icon = ft.Icons.FLASHLIGHT_ON if on else ft.Icons.FLASHLIGHT_OFF
             flash_icon.color = BG if on else PRIMARY
             flash_label.color = BG if on else TEXT
             flash_pill.bgcolor = PRIMARY if on else CARD
@@ -1189,7 +1191,10 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                 setattr(page, "_pending_category_override", (vpa.lower(), state["selected_cat_id"], cat_name))
             try:
                 flow = initiate_upi_intent_flow(state["raw_qr"], amt_val)
-                launch_upi_intent(flow["intent_uri"], page=page)
+                if flow.get("psp_warning") and not state["psp_warning"]:
+                    state["psp_warning"] = str(flow["psp_warning"]).strip()
+                    _notify(page, state["psp_warning"], WARN)
+                launch_upi_intent(flow["intent_uri"], page=page, internal_id=flow["internal_id"])
             except ValueError as exc:
                 _notify(page, str(exc) or "Invalid UPI payment details.", DANGER)
                 return
@@ -1292,8 +1297,33 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
             spacing=6,
         )
 
+        psp_warning_text = str(state.get("psp_warning") or "").strip()
+        psp_warning_banner = (
+            ft.Container(
+                padding=_pad(12, 8, 12, 8),
+                bgcolor=CARD,
+                border=_border(WARN, 1.0),
+                border_radius=10,
+                content=ft.Row(
+                    [
+                        ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=WARN),
+                        ft.Text(
+                            psp_warning_text,
+                            size=11,
+                            weight=ft.FontWeight.W_600,
+                            color=WARN,
+                            expand=True,
+                        ),
+                    ],
+                    spacing=8,
+                ),
+            )
+            if psp_warning_text
+            else ft.Container(visible=False)
+        )
+
         amount_stage = ft.Container(
-            expand=True,
+            padding=_pad(0, 14, 0, 14),
             alignment=_center_align(),
             content=ft.Column(
                 [
@@ -1343,11 +1373,13 @@ def build_scanner_view(page: ft.Page = None) -> ft.Control:
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
                 merchant_card,
+                psp_warning_banner,
                 category_picker_strip,
                 amount_stage,
                 pay_cta,
             ],
             spacing=10,
+            scroll=ft.ScrollMode.AUTO,
             expand=True,
         )
 
